@@ -1,0 +1,42 @@
+# До задачи boot dist/index.js может сразу завершиться — стек раньше не деплоить.
+# Каталог /data принадлежит root и остаётся доступным на запись после монтирования тома.
+FROM node:22-bookworm-slim AS build
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 make g++ \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY . .
+RUN npm run build \
+    && if [ -f webapp/vite.config.ts ]; then \
+         ./node_modules/.bin/vite build --config webapp/vite.config.ts --root webapp --outDir dist; \
+       fi \
+    && npm prune --omit=dev \
+    && mkdir -p /export/dist /export/webapp \
+    && cp -a dist/. /export/dist/ \
+    && cp -a node_modules /export/node_modules \
+    && if [ -d webapp/dist ]; then cp -a webapp/dist /export/webapp/dist; fi
+
+FROM node:22-bookworm-slim
+
+ENV NODE_ENV=production \
+    PORT=3000 \
+    DATA_DIR=/data
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+COPY --from=build /export/node_modules ./node_modules
+COPY --from=build /export/dist ./dist
+COPY --from=build /export/webapp ./webapp
+
+RUN mkdir -p /data
+
+EXPOSE 3000
+
+CMD ["node", "dist/index.js"]
