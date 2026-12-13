@@ -13,7 +13,9 @@ import { formatMessage } from "./format.js";
  *
  * Callback data is `m:<peerId>`, `u:<peerId>`, and `x:<peerId>`. Each one
  * updates that flag and answers the query, including when the flag is already
- * what was asked. Other callback data is left for the command handlers.
+ * what was asked. The second row is `s:<peerId>:<messages.id>` for the summary
+ * handler. This module does not answer `s:`, and its callback pattern does not
+ * match that prefix. Other callback data is left for the command handlers.
  */
 
 type Sqlite = Database.Database;
@@ -87,7 +89,12 @@ export function createPush(options: CreatePushOptions): Push {
       });
       const sent = await options.api.sendMessage(options.ownerId, formatted.text, {
         parse_mode: formatted.parse_mode,
-        reply_markup: pushKeyboard(input.peerId, peer?.muted ?? false, options.publicBaseUrl),
+        reply_markup: pushKeyboard(
+          input.peerId,
+          peer?.muted ?? false,
+          options.publicBaseUrl,
+          input.messageRowId,
+        ),
       });
       assertSafeInteger(sent.chat.id, "tgChatId");
       assertSafeInteger(sent.message_id, "tgMessageId");
@@ -152,13 +159,22 @@ function readCallback(data: string): { action: "m" | "u" | "x"; peerId: number }
   return { action, peerId };
 }
 
-function pushKeyboard(peerId: number, muted: boolean, publicBaseUrl: string): InlineKeyboard {
+function pushKeyboard(
+  peerId: number,
+  muted: boolean,
+  publicBaseUrl: string,
+  messageRowId: number,
+): InlineKeyboard {
   const label = muted ? "Unmute" : "Mute";
   const data = muted ? `u:${peerId}` : `m:${peerId}`;
+  // `s:<peerId>:<rowId>` stays under Telegram's 64-byte callback_data cap
+  // for peer 2000000125 and a safe-integer row id (at most 16 digits).
   return new InlineKeyboard()
     .text(label, data)
     .text("Exclude", `x:${peerId}`)
-    .webApp("Open", openAppUrl(publicBaseUrl, peerId));
+    .webApp("Open", openAppUrl(publicBaseUrl, peerId))
+    .row()
+    .text("Сводка", `s:${peerId}:${messageRowId}`);
 }
 
 function openAppUrl(publicBaseUrl: string, peerId: number): string {
