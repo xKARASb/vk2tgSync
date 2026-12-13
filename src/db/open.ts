@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS messages (
   tg_chat_id    INTEGER,
   tg_message_id INTEGER,
   random_id     INTEGER,
+  media         TEXT,
   UNIQUE (peer_id, vk_message_id)
 );
 
@@ -46,6 +47,29 @@ CREATE UNIQUE INDEX IF NOT EXISTS messages_tg
 
 CREATE INDEX IF NOT EXISTS messages_peer_time
   ON messages (peer_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS message_tg (
+  tg_chat_id    INTEGER NOT NULL,
+  tg_message_id INTEGER NOT NULL,
+  message_id    INTEGER NOT NULL REFERENCES messages(id),
+  PRIMARY KEY (tg_chat_id, tg_message_id)
+);
+
+CREATE INDEX IF NOT EXISTS message_tg_message
+  ON message_tg (message_id);
+
+CREATE TABLE IF NOT EXISTS media_files (
+  message_id    INTEGER NOT NULL REFERENCES messages(id),
+  attach_index  INTEGER NOT NULL,
+  rel_path      TEXT    NOT NULL,
+  byte_size     INTEGER NOT NULL,
+  content_type  TEXT    NOT NULL,
+  stored_at     INTEGER NOT NULL,
+  PRIMARY KEY (message_id, attach_index)
+);
+
+CREATE INDEX IF NOT EXISTS media_files_stored
+  ON media_files (stored_at, message_id, attach_index);
 
 CREATE TABLE IF NOT EXISTS kv (
   key   TEXT PRIMARY KEY,
@@ -69,6 +93,26 @@ CREATE TABLE IF NOT EXISTS summaries (
 );
 `;
 
+/**
+ * CREATE TABLE IF NOT EXISTS does not add a column to a messages table that
+ * already exists. Production files gain media on the next open.
+ */
+function ensureMediaColumn(db: Database.Database): void {
+  const columns = db.pragma("table_info(messages)");
+  const hasMedia =
+    Array.isArray(columns) &&
+    columns.some(
+      (column) =>
+        typeof column === "object" &&
+        column !== null &&
+        "name" in column &&
+        column.name === "media",
+    );
+  if (!hasMedia) {
+    db.exec("ALTER TABLE messages ADD COLUMN media TEXT");
+  }
+}
+
 export function openDatabase(filename: string): Database.Database {
   if (filename !== ":memory:") {
     mkdirSync(dirname(filename), { recursive: true });
@@ -78,5 +122,6 @@ export function openDatabase(filename: string): Database.Database {
   db.pragma("foreign_keys = ON");
   db.pragma("busy_timeout = 5000");
   db.exec(schemaSql);
+  ensureMediaColumn(db);
   return db;
 }
