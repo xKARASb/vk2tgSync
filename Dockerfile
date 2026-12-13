@@ -1,4 +1,4 @@
-# До задачи boot dist/index.js может сразу завершиться — стек раньше не деплоить.
+# CMD совпадает с npm start: node dist/index.js
 # Каталог /data принадлежит root и остаётся доступным на запись после монтирования тома.
 FROM node:22-bookworm-slim AS build
 
