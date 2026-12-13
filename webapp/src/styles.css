@@ -489,6 +489,28 @@ button:disabled {
   gap: 12px;
 }
 
+.poll-choice {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  width: 100%;
+  margin: 0;
+  padding: 2px 0 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: start;
+}
+
+.poll-choice[aria-pressed="true"] {
+  box-shadow: inset 3px 0 0 currentColor;
+}
+
+.poll-choice:disabled {
+  opacity: 0.55;
+}
+
 .poll-votes,
 .poll-total {
   font-variant-numeric: tabular-nums;

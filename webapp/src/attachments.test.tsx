@@ -64,6 +64,7 @@ describe("Attachments", () => {
         if (headers.has("Authorization")) throw new Error("ticket src sent tma");
         return new Response(null, { status: 200 });
       }
+      if (url.startsWith("/api/polls/") && method === "GET") return json(POLL);
       if (url !== "/api/media/ticket") throw new Error(`unexpected ${url}`);
       const body = JSON.parse(String(init?.body)) as { messageId: number; index: number };
       return json({

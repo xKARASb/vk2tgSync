@@ -33,9 +33,11 @@ export function Conversation({ peer, onBack, onPeer, onActivity }: ConversationP
   const scrollMode = useRef<"bottom" | "keep">("bottom");
   const scrollAnchor = useRef(0);
   const loadingOlderRef = useRef(false);
+  const focusMessageId = useRef<number | null>(readFocusMessageId(window.location.search));
 
   useEffect(() => {
     const controller = new AbortController();
+    focusMessageId.current = readFocusMessageId(window.location.search);
     setLoading(true);
     setError(null);
     setMessages([]);
@@ -65,6 +67,12 @@ export function Conversation({ peer, onBack, onPeer, onActivity }: ConversationP
     const thread = threadRef.current;
     if (!thread) return;
     if (scrollMode.current === "bottom") {
+      const focusId = focusMessageId.current;
+      const row = focusId == null ? null : thread.querySelector(`[data-message-id="${focusId}"]`);
+      if (row instanceof HTMLElement && typeof row.scrollIntoView === "function") {
+        row.scrollIntoView({ block: "center" });
+        return;
+      }
       thread.scrollTop = thread.scrollHeight;
       return;
     }
@@ -223,6 +231,7 @@ export function Conversation({ peer, onBack, onPeer, onActivity }: ConversationP
               key={message.id}
               className={`bubble ${message.direction === "out" ? "out" : "in"}`}
               data-direction={message.direction}
+              data-message-id={message.id}
             >
               {message.direction === "in" && message.senderName ? (
                 <span className="sender">{message.senderName}</span>
@@ -240,6 +249,7 @@ export function Conversation({ peer, onBack, onPeer, onActivity }: ConversationP
       <Composer
         peerId={peer.peerId}
         onSent={(message) => {
+          focusMessageId.current = null;
           scrollMode.current = "bottom";
           setMessages((current) => mergeMessages(current, [message]));
           onActivity(message);
@@ -247,4 +257,12 @@ export function Conversation({ peer, onBack, onPeer, onActivity }: ConversationP
       />
     </div>
   );
+}
+
+/** Row id from `?msg=`. The Telegram poll button opens `/?peer=&msg=`. */
+function readFocusMessageId(search: string): number | null {
+  const raw = new URLSearchParams(search).get("msg");
+  if (raw == null || !/^[1-9]\d*$/.test(raw)) return null;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) ? id : null;
 }

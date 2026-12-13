@@ -76,6 +76,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   delete window.Telegram;
+  window.history.pushState({}, "", "/");
 });
 
 describe("Conversation summary", () => {
@@ -249,6 +250,7 @@ describe("Conversation media", () => {
           ],
         });
       }
+      if (url.startsWith("/api/polls/") && method === "GET") return json(poll);
       if (url === "/api/media/ticket" && method === "POST") {
         const body = JSON.parse(String(init?.body)) as { messageId: number; index: number };
         return json({
@@ -295,6 +297,15 @@ describe("Conversation media", () => {
     expect(pollNode?.textContent).toContain("Голосов: 10");
     expect(pollNode?.querySelector("button")).toBeNull();
     expect(pollNode?.querySelector("a")).toBeNull();
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/polls/2/2",
+        expect.objectContaining({
+          method: "GET",
+          headers: expect.objectContaining({ Authorization: "tma query_id=test" }) as object,
+        }),
+      );
+    });
 
     const tickets = fetchMock.mock.calls.filter((call) => String(call[0]) === "/api/media/ticket");
     expect(tickets).toHaveLength(2);
@@ -307,13 +318,42 @@ describe("Conversation media", () => {
       JSON.stringify({ messageId: 2, index: 0 }),
       JSON.stringify({ messageId: 2, index: 1 }),
     ]);
-    expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/api/polls"))).toBe(false);
+    const pollCalls = fetchMock.mock.calls.filter((call) => String(call[0]).includes("/api/polls"));
+    expect(pollCalls.map((call) => String(call[0]))).toEqual(["/api/polls/2/2"]);
+    expect((pollCalls[0]?.[1] as RequestInit).method).toBe("GET");
+    expect(JSON.stringify((pollCalls[0]?.[1] as RequestInit).body ?? "")).not.toContain("ownerId");
     for (const call of fetchMock.mock.calls) {
       const url = String(call[0]);
       if (!url.startsWith("/media/")) continue;
       const headers = new Headers((call[1] as RequestInit | undefined)?.headers);
       expect(headers.has("Authorization")).toBe(false);
     }
+    expect(screen.getByRole("button", { name: "Непрочитанные" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Последние 50" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "За сутки" })).toBeTruthy();
+  });
+
+  it("scrolls the history to the msg row", async () => {
+    window.history.pushState({}, "", "/?peer=7&msg=2");
+    const seen: Element[] = [];
+    vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(function (this: HTMLElement) {
+      seen.push(this);
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/peers/7/messages" && method === "GET") {
+        return json({ messages: [message(1), message(2), message(3)] });
+      }
+      throw new Error(`${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    installTelegram();
+    renderChat();
+
+    const row = (await screen.findByText("текст 2")).closest("article");
+    expect(row?.getAttribute("data-message-id")).toBe("2");
+    await waitFor(() => expect(seen.includes(row as Element)).toBe(true));
     expect(screen.getByRole("button", { name: "Непрочитанные" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Последние 50" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "За сутки" })).toBeTruthy();
