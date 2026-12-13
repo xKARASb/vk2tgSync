@@ -5,7 +5,12 @@
  * which mounts these routes after `/healthz` and before static files.
  * Every `/api` request needs `Authorization: tma <initData>`. `/healthz` stays open.
  * The first read of an empty peer loads the last 50 messages with
- * `messages.getHistory` and `INSERT OR IGNORE`. A `before` page does not call VK.
+ * `messages.getHistory` and `INSERT OR IGNORE`. That backfill stores the media
+ * model without a download URL and, when `media` is set, the same files ingest
+ * stores. A repeat of a VK message id does not download again. A `before` page
+ * does not call VK.
+ * `POST /api/media/ticket` and `GET /media/...` are registered when `media` is
+ * set. The GET route is on the app root and does not use initData.
  * Sending goes through outbound-send. A VK failure is 502 and writes no outbound row.
  * This module does not read the environment and does not touch the network itself.
  */
@@ -29,8 +34,16 @@ import {
 import { getPeer, listPeers, setPeerFlags, type Peer, type PeerFlagPatch } from "../db/peers.js";
 import { summarizeAttachments } from "../vk/attachments.js";
 import { VkApiError } from "../vk/errors.js";
-import { parseVkEvent } from "../vk/events.js";
+import { parseVkEvent, type Inbound } from "../vk/events.js";
+import { parseMedia, type ParsedMedia } from "../vk/media.js";
+import { resolveMedia } from "../vk/resolve-media.js";
 import { verifyInitData } from "./init-data.js";
+import {
+  createMediaHttp,
+  mediaModelsJson,
+  storeIncomingFiles,
+  type MediaLibrary,
+} from "./media-ticket.js";
 import type { RegisterApi } from "./server.js";
 
 type Sqlite = Database.Database;
@@ -53,6 +66,12 @@ export interface ApiRoutesOptions {
   nowSeconds?: () => number;
   outbound: OutboundSend;
   history: MessageHistory;
+  /**
+   * File library for the empty-history backfill and for media tickets.
+   * Omit it to leave `GET /media` unregistered. Retention is this object's
+   * `retentionDays`, not the environment.
+   */
+  media?: MediaLibrary;
 }
 
 /** JSON peer. Flags are booleans. `updatedAt` stays in SQLite. */
@@ -75,6 +94,8 @@ export interface MessageJson {
   senderName: string | null;
   body: string;
   extra: string | null;
+  /** Parsed `messages.media`, or null when the row has none. */
+  media: unknown[] | null;
   createdAt: number;
 }
 
@@ -97,6 +118,17 @@ export function createApiRegistration(options: ApiRoutesOptions): RegisterApi {
 /** Mount `/api` on an existing Fastify instance. */
 export async function registerApiRoutes(app: FastifyInstance, options: ApiRoutesOptions): Promise<void> {
   const settings = checkOptions(options);
+  const mediaHttp = settings.media
+    ? createMediaHttp({
+        db: settings.db,
+        botToken: settings.botToken,
+        nowSeconds: settings.nowSeconds ?? (() => Math.floor(Date.now() / 1000)),
+        dataDir: settings.media.dataDir,
+        retentionDays: settings.media.retentionDays,
+        getById: settings.media.getById,
+        fetch: settings.media.fetch,
+      })
+    : undefined;
   await app.register(
     async (api) => {
       api.addHook("onRequest", async (request, reply) => {
@@ -146,6 +178,8 @@ export async function registerApiRoutes(app: FastifyInstance, options: ApiRoutes
         return { messages: page.map(toMessageJson) };
       });
 
+      if (mediaHttp) mediaHttp.registerApi(api);
+
       api.post<{ Params: { id: string } }>("/peers/:id/messages", async (request, reply) => {
         const peerId = parsePeerId(request.params.id);
         const text = readText(request.body);
@@ -169,6 +203,7 @@ export async function registerApiRoutes(app: FastifyInstance, options: ApiRoutes
     },
     { prefix: "/api" },
   );
+  if (mediaHttp) mediaHttp.registerRoot(app);
 }
 
 function checkOptions(options: ApiRoutesOptions): ApiRoutesOptions {
@@ -186,7 +221,20 @@ function checkOptions(options: ApiRoutesOptions): ApiRoutesOptions {
   if (options.nowSeconds !== undefined && typeof options.nowSeconds !== "function") {
     throw new TypeError("nowSeconds must be a function");
   }
+  readMediaLibrary(options.media);
   return options;
+}
+
+function readMediaLibrary(media: MediaLibrary | undefined): void {
+  if (media === undefined) return;
+  if (typeof media.dataDir !== "string" || media.dataDir.length === 0 || media.dataDir.includes("\0")) {
+    throw new TypeError("dataDir must be a non-empty string");
+  }
+  if (!Number.isSafeInteger(media.retentionDays) || media.retentionDays < 0) {
+    throw new TypeError("retentionDays must be a non-negative integer");
+  }
+  if (typeof media.getById !== "function") throw new TypeError("getById must be a function");
+  if (typeof media.fetch !== "function") throw new TypeError("fetch must be a function");
 }
 
 function authorized(header: string | string[] | undefined, options: ApiRoutesOptions): boolean {
@@ -209,35 +257,93 @@ function readTmaHeader(header: string | string[] | undefined): string | null {
   return match[1] ?? null;
 }
 
+interface PreparedHistory {
+  row: NewMessage;
+  parsed: ParsedMedia[];
+}
+
 async function backfillHistory(options: ApiRoutesOptions, peerId: number): Promise<void> {
   const page = await options.history.getHistory({ peerId, count: HISTORY_BACKFILL_COUNT });
   if (!page || !Array.isArray(page.items)) {
     throw new TypeError("messages.getHistory items are missing");
   }
-  const rows = historyRows(peerId, page.items);
-  const insert = options.db.transaction((batch: readonly NewMessage[]) => {
-    for (const row of batch) insertMessage(options.db, row);
+  const storedAt = options.media ? currentSeconds(options) : 0;
+  const prepared = await prepareHistory(options, peerId, page.items);
+  const inserted: Array<{ messageId: number; parsed: ParsedMedia[] }> = [];
+  const insert = options.db.transaction(() => {
+    for (const item of prepared) {
+      const result = insertMessage(options.db, item.row);
+      if (result.inserted) inserted.push({ messageId: result.message.id, parsed: item.parsed });
+    }
   });
-  insert(rows);
+  insert();
+  if (!options.media) return;
+  for (const item of inserted) {
+    await storeIncomingFiles(options.media, options.db, item.messageId, item.parsed, storedAt);
+  }
 }
 
-function historyRows(peerId: number, items: readonly unknown[]): NewMessage[] {
-  const rows: NewMessage[] = [];
+/**
+ * One row per VK message id. A second copy in the same page, or a row that
+ * is already stored, is not resolved and is not downloaded.
+ */
+async function prepareHistory(
+  options: ApiRoutesOptions,
+  peerId: number,
+  items: readonly unknown[],
+): Promise<PreparedHistory[]> {
+  const prepared: PreparedHistory[] = [];
+  const seen = new Set<number>();
   for (const item of items) {
     const event = parseVkEvent(item);
     if (!event || event.deleted || event.service || event.peerId !== peerId) continue;
-    rows.push({
-      peerId,
-      vkMessageId: event.vkMessageId,
-      direction: event.outgoing ? "out" : "in",
-      senderVkId: event.senderVkId ?? null,
-      body: event.text,
-      extra: extraHtml(event.attachments, peerId),
-      createdAt: event.sentAt,
-      randomId: event.randomId ?? null,
+    if (seen.has(event.vkMessageId) || vkMessageStored(options.db, peerId, event.vkMessageId)) {
+      continue;
+    }
+    seen.add(event.vkMessageId);
+    const parsed = await resolveHistoryMedia(options, event);
+    prepared.push({
+      parsed,
+      row: {
+        peerId,
+        vkMessageId: event.vkMessageId,
+        direction: event.outgoing ? "out" : "in",
+        senderVkId: event.senderVkId ?? null,
+        body: event.text,
+        extra: extraHtml(event.attachments, peerId),
+        media: mediaModelsJson(parsed),
+        createdAt: event.sentAt,
+        randomId: event.randomId ?? null,
+      },
     });
   }
-  return rows;
+  return prepared;
+}
+
+async function resolveHistoryMedia(options: ApiRoutesOptions, event: Inbound): Promise<ParsedMedia[]> {
+  if (!options.media) return parseMedia(event.attachments);
+  return resolveMedia({
+    attachments: event.attachments,
+    vkMessageId: event.vkMessageId,
+    getById: options.media.getById,
+  });
+}
+
+function vkMessageStored(db: Sqlite, peerId: number, vkMessageId: number): boolean {
+  const row = db
+    .prepare<[number, number], { ok: number }>(
+      "SELECT 1 AS ok FROM messages WHERE peer_id = ? AND vk_message_id = ?",
+    )
+    .get(peerId, vkMessageId);
+  return row !== undefined;
+}
+
+function currentSeconds(options: ApiRoutesOptions): number {
+  const now = options.nowSeconds ? options.nowSeconds() : Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(now) || now < 0) {
+    throw new TypeError("nowSeconds must return a non-negative integer");
+  }
+  return now;
 }
 
 function extraHtml(attachments: unknown, peerId: number): string | null {
@@ -271,8 +377,19 @@ function toMessageJson(message: Message): MessageJson {
     senderName: message.senderName,
     body: message.body,
     extra: message.extra,
+    media: mediaJsonValue(message.media),
     createdAt: message.createdAt,
   };
+}
+
+function mediaJsonValue(raw: string | null): unknown[] | null {
+  if (raw === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function parsePeerId(value: string): number | null {
