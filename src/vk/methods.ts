@@ -7,6 +7,8 @@
  * Error 5 forces one reissue and one retry. A second 5, captcha (14),
  * code 17, and a dead-cookie method body raise one incident and stop.
  * Peer titles and sender names share one process-lifetime cache.
+ * `messages.getById`, `polls.getById`, `polls.addVote`, and `polls.deleteVote`
+ * use that same host and queue.
  */
 
 import {
@@ -120,6 +122,19 @@ export interface SendMessageInput {
   replyTo?: number;
 }
 
+/** Coordinates of one poll. `ownerId` is negative for a community. */
+export interface GetPollByIdInput {
+  ownerId: number;
+  pollId: number;
+  isBoard: boolean;
+}
+
+/** Same coordinates as `getPollById`, plus the answers to vote or remove. */
+export interface PollVoteInput extends GetPollByIdInput {
+  /** Positive answer ids. Sent as comma-separated `answer_ids`. */
+  answerIds: readonly number[];
+}
+
 export interface VkUser {
   id: number;
   firstName: string;
@@ -150,6 +165,23 @@ export interface VkMethods {
   getConversationsById(peerIds: readonly number[]): Promise<ConversationsById>;
   /** `messages.send`. Returns the new VK message id. */
   send(input: SendMessageInput): Promise<number>;
+  /**
+   * `messages.getById` for one message id.
+   * Returns the first `items` entry, the raw VK message object.
+   */
+  getMessageById(messageId: number): Promise<unknown>;
+  /** `polls.getById`. Returns the raw poll object VK sent. */
+  getPollById(input: GetPollByIdInput): Promise<unknown>;
+  /**
+   * `polls.addVote`. `answerIds` is a non-empty list of positive integers.
+   * Returns VK's 0 or 1.
+   */
+  addVote(input: PollVoteInput): Promise<number>;
+  /**
+   * `polls.deleteVote`. Same coordinates and `answerIds` as `addVote`.
+   * Returns VK's 0 or 1.
+   */
+  deleteVote(input: PollVoteInput): Promise<number>;
   /**
    * `users.get` with first name, last name, and screen name.
    * At most 100 ids. An empty list does not call VK.
@@ -191,6 +223,10 @@ export function createVkMethods(options: CreateVkMethodsOptions): VkMethods {
     getHistory,
     getConversationsById,
     send,
+    getMessageById,
+    getPollById,
+    addVote,
+    deleteVote,
     usersGet,
     groupsGetById,
     resolvePeerTitle,
@@ -247,6 +283,27 @@ export function createVkMethods(options: CreateVkMethodsOptions): VkMethods {
     if (input.replyTo !== undefined) params.reply_to = requireMessageId(input.replyTo);
     const body = await invoke("messages.send", params);
     return readMessageId(body);
+  }
+
+  async function getMessageById(messageId: number): Promise<unknown> {
+    const id = requireVkMessageId(messageId);
+    const body = await invoke("messages.getById", { message_ids: String(id) });
+    return readMessageObject(body);
+  }
+
+  async function getPollById(input: GetPollByIdInput): Promise<unknown> {
+    const body = await invoke("polls.getById", pollParams(input));
+    return readPollObject(body);
+  }
+
+  async function addVote(input: PollVoteInput): Promise<number> {
+    const body = await invoke("polls.addVote", voteParams(input));
+    return readVoteResult(body, "polls.addVote");
+  }
+
+  async function deleteVote(input: PollVoteInput): Promise<number> {
+    const body = await invoke("polls.deleteVote", voteParams(input));
+    return readVoteResult(body, "polls.deleteVote");
   }
 
   async function usersGet(userIds: readonly number[]): Promise<VkUser[]> {
@@ -484,6 +541,47 @@ function readMessageId(body: unknown): number {
   return id;
 }
 
+function readMessageObject(body: unknown): unknown {
+  if (!isRecord(body) || !Array.isArray(body.items) || body.items.length === 0) {
+    throw new VkMethodShapeError("VK messages.getById response is invalid");
+  }
+  const message = body.items[0];
+  if (!isRecord(message)) {
+    throw new VkMethodShapeError("VK messages.getById response is invalid");
+  }
+  return message;
+}
+
+function readPollObject(body: unknown): unknown {
+  if (!isRecord(body)) {
+    throw new VkMethodShapeError("VK polls.getById response is invalid");
+  }
+  return body;
+}
+
+function readVoteResult(body: unknown, method: string): number {
+  const value = readSafeInt(body);
+  if (value !== 0 && value !== 1) {
+    throw new VkMethodShapeError(`VK ${method} response is invalid`);
+  }
+  return value;
+}
+
+function pollParams(input: GetPollByIdInput): VkMethodParams {
+  return {
+    owner_id: requireOwnerId(input.ownerId),
+    poll_id: requirePollId(input.pollId),
+    is_board: requireBoard(input.isBoard),
+  };
+}
+
+function voteParams(input: PollVoteInput): VkMethodParams {
+  return {
+    ...pollParams(input),
+    answer_ids: requireAnswerIds(input.answerIds).join(","),
+  };
+}
+
 function parseUser(value: unknown): VkUser | null {
   if (!isRecord(value)) return null;
   const id = readSafeInt(value.id);
@@ -647,6 +745,52 @@ function requireMessageId(value: number): number {
     throw new VkMethodShapeError("VK reply_to is invalid");
   }
   return value;
+}
+
+function requireVkMessageId(value: number): number {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new VkMethodShapeError("VK message id is invalid");
+  }
+  return value;
+}
+
+function requireOwnerId(value: number): number {
+  if (!Number.isSafeInteger(value) || value === 0) {
+    throw new VkMethodShapeError("VK owner id is invalid");
+  }
+  return value;
+}
+
+function requirePollId(value: number): number {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new VkMethodShapeError("VK poll id is invalid");
+  }
+  return value;
+}
+
+function requireBoard(value: boolean): 0 | 1 {
+  if (typeof value !== "boolean") {
+    throw new VkMethodShapeError("VK is_board is invalid");
+  }
+  return value ? 1 : 0;
+}
+
+function requireAnswerIds(values: readonly number[]): number[] {
+  if (!Array.isArray(values)) {
+    throw new VkMethodShapeError("VK answer id list is invalid");
+  }
+  if (values.length === 0) {
+    throw new VkMethodShapeError("VK answer id list is empty");
+  }
+  if (values.length > MAX_ID_LIST) {
+    throw new VkMethodShapeError("VK answer id list is too long");
+  }
+  return values.map((value) => {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new VkMethodShapeError("VK answer id is invalid");
+    }
+    return value;
+  });
 }
 
 function requireIdList(values: readonly number[], label: string): number[] {
