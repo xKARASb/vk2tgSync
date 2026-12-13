@@ -310,7 +310,13 @@ describe("Dockerfile", () => {
     expect(dockerfile).toContain("python3 make g++");
     expect(dockerfile).toContain("npm ci");
     expect(dockerfile).toContain("npm run build");
-    expect(dockerfile).toContain("webapp/vite.config.ts");
+    expect(dockerfile).toContain(
+      "./node_modules/.bin/vite build --config webapp/vite.config.ts;",
+    );
+    expect(dockerfile).not.toMatch(/vite build\b[^\n]*--(?:root|outDir)\b/);
+    const viteConfig = readRepo("webapp/vite.config.ts");
+    expect(viteConfig).toContain('root: fileURLToPath(new URL(".", import.meta.url))');
+    expect(viteConfig).toContain('outDir: "dist"');
     expect(dockerfile).toContain("npm prune --omit=dev");
     expect(dockerfile).toContain("COPY --from=build /export/dist ./dist");
     expect(dockerfile).toContain("COPY --from=build /export/node_modules ./node_modules");
