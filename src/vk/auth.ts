@@ -213,7 +213,7 @@ export function createAuth(options: CreateAuthOptions): VkAuth {
 
   function mintInit(which: VkTokenSource): RequestInit {
     const headers: Record<string, string> = {
-      Cookie: cookies,
+      Cookie: cookieHeader(which, cookies),
       "User-Agent": userAgent,
     };
     if (which === "web.vk.me") {
@@ -255,6 +255,7 @@ function transportStatus(attempt: Attempt): number | null {
 
 function tokenFromVkMe(body: unknown, nowMs: number): VkAccessToken | null {
   if (!Array.isArray(body)) return null;
+  // A live web.vk.me mint is often one element, so the token is at [0], not [1].
   const records = body.filter(isTokenRecord);
   const chosen = records.find((record) => record.profile_type === 0) ?? records[0];
   if (!chosen) return null;
@@ -333,6 +334,31 @@ function parseBody(text: string): unknown {
 
 function normalizeCookies(raw: string): string {
   return raw.trim().replace(/^cookie\s*:\s*/i, "").trim();
+}
+
+/**
+ * web.vk.me accepts `remixdsid` alone. When that pair is in the jar, send only
+ * it. login.vk.ru still gets the whole header: its session is `remixsid` and `p`.
+ */
+function cookieHeader(source: VkTokenSource, cookies: string): string {
+  if (source !== "web.vk.me") return cookies;
+  const remixdsid = readCookieValue(cookies, "remixdsid");
+  if (remixdsid === null) return cookies;
+  return `remixdsid=${remixdsid}`;
+}
+
+function readCookieValue(header: string, name: string): string | null {
+  const wanted = name.toLowerCase();
+  for (const part of header.split(";")) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim().toLowerCase();
+    if (key !== wanted) continue;
+    const value = trimmed.slice(eq + 1).trim();
+    return value.length > 0 ? value : null;
+  }
+  return null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -78,7 +78,8 @@ describe("createAuth", () => {
       redirect: "manual",
       body: null,
     });
-    expect(header(http.seen[0]!, "cookie")).toBe(COOKIE);
+    expect(header(http.seen[0]!, "cookie")).toBe("remixdsid=super-secret-cookie");
+    expect(header(http.seen[0]!, "cookie")).not.toContain("another-secret");
     expect(header(http.seen[0]!, "user-agent")).toBe(USER_AGENT);
     expect(header(http.seen[0]!, "origin")).toBeUndefined();
 
@@ -86,6 +87,70 @@ describe("createAuth", () => {
     expect(cached).toBe(token);
     expect(http.seen).toHaveLength(1);
     expect(secretsAbsent(token)).toBe(true);
+  });
+
+  it("reads a one-element web.vk.me array from index 0", async () => {
+    const clock = createClock();
+    const http = createFetch(() =>
+      jsonResponse([{ access_token: PERSONAL, expires: 900, user_id: 7, profile_type: 0 }]),
+    );
+    const auth = createAuth({
+      cookies: "remixstlid=junk; remixdsid=vk1.a.session-cookie; remixsid=other",
+      userAgent: USER_AGENT,
+      fetch: http.fetch,
+      now: clock.now,
+      sleep: clock.sleep,
+    });
+
+    const token = await auth.getToken();
+
+    expect(token.accessToken).toBe(PERSONAL);
+    expect(token.userId).toBe(7);
+    expect(token.expiresAt).toBe(START + 900_000);
+    expect(token.source).toBe("web.vk.me");
+    expect(header(http.seen[0], "cookie")).toBe("remixdsid=vk1.a.session-cookie");
+    expect(header(http.seen[0], "cookie")).not.toContain("remixsid");
+    expect(header(http.seen[0], "cookie")).not.toContain("junk");
+    expect(http.seen).toHaveLength(1);
+  });
+
+  it("reads a two-element array from whichever index has access_token", async () => {
+    const onlyFirst = createFetch(() =>
+      jsonResponse([
+        { access_token: PERSONAL, profile_type: 0, user_id: 1, expires: 900 },
+        { user_id: 2, profile_type: 2 },
+      ]),
+    );
+    const fromFirst = harness(onlyFirst);
+    expect((await fromFirst.getToken()).accessToken).toBe(PERSONAL);
+
+    const onlySecond = createFetch(() =>
+      jsonResponse([
+        { user_id: 9 },
+        { access_token: WORK, profile_type: 0, user_id: 4, expires: 900 },
+      ]),
+    );
+    const fromSecond = harness(onlySecond);
+    const token = await fromSecond.getToken();
+    expect(token.accessToken).toBe(WORK);
+    expect(token.userId).toBe(4);
+    expect(token.source).toBe("web.vk.me");
+  });
+
+  it("sends the full cookie header when remixdsid is absent", async () => {
+    const jar = "remixsid=web-session; p=login-secret";
+    const http = createFetch(() =>
+      jsonResponse([{ access_token: PERSONAL, profile_type: 0, user_id: 1, expires: 900 }]),
+    );
+    const auth = createAuth({
+      cookies: jar,
+      userAgent: USER_AGENT,
+      fetch: http.fetch,
+      now: () => START,
+      sleep: async () => undefined,
+    });
+    await auth.getToken();
+    expect(header(http.seen[0], "cookie")).toBe(jar);
   });
 
   it("does not treat profile_type \"0\" as the personal profile", async () => {
@@ -551,7 +616,8 @@ describe("createAuth", () => {
         sleep: async () => undefined,
       });
       await auth.getToken();
-      expect(header(http.seen[0]!, "cookie")).toBe(COOKIE);
+      expect(header(http.seen[0]!, "cookie")).toBe("remixdsid=super-secret-cookie");
+      expect(header(http.seen[0]!, "cookie")).not.toContain("another-secret");
       expect(header(http.seen[0]!, "cookie")).not.toContain("from-the-environment");
     } finally {
       if (previous === undefined) delete process.env.VK_COOKIES;
