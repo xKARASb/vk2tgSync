@@ -134,6 +134,20 @@ describe("openDatabase", () => {
         "tg_chat_id",
         "tg_message_id",
         "random_id",
+        "media",
+      ]);
+      expect(columnNames(db, "message_tg")).toEqual([
+        "tg_chat_id",
+        "tg_message_id",
+        "message_id",
+      ]);
+      expect(columnNames(db, "media_files")).toEqual([
+        "message_id",
+        "attach_index",
+        "rel_path",
+        "byte_size",
+        "content_type",
+        "stored_at",
       ]);
       expect(columnNames(db, "kv")).toEqual(["key", "value"]);
       expect(columnNames(db, "peer_reads")).toEqual([
@@ -155,17 +169,40 @@ describe("openDatabase", () => {
         )
         .all();
       expect(indexes.map((index) => index.name)).toEqual([
+        "media_files_stored",
+        "message_tg_message",
         "messages_peer_time",
         "messages_tg",
       ]);
-      expect(indexes[1]?.sql).toContain("UNIQUE");
-      expect(indexes[1]?.sql).toContain("tg_message_id IS NOT NULL");
+      const messagesTg = indexes.find((index) => index.name === "messages_tg");
+      expect(messagesTg?.sql).toContain("UNIQUE");
+      expect(messagesTg?.sql).toContain("tg_message_id IS NOT NULL");
+      expect(
+        indexes.find((index) => index.name === "message_tg_message")?.sql,
+      ).toContain("ON message_tg (message_id)");
+      expect(
+        indexes.find((index) => index.name === "media_files_stored")?.sql,
+      ).toContain("ON media_files (stored_at, message_id, attach_index)");
       const foreignKeys = db.prepare("PRAGMA foreign_key_list(messages)").all();
       expect(foreignKeys).toEqual([
         expect.objectContaining({
           table: "peers",
           from: "peer_id",
           to: "peer_id",
+        }),
+      ]);
+      expect(db.prepare("PRAGMA foreign_key_list(message_tg)").all()).toEqual([
+        expect.objectContaining({
+          table: "messages",
+          from: "message_id",
+          to: "id",
+        }),
+      ]);
+      expect(db.prepare("PRAGMA foreign_key_list(media_files)").all()).toEqual([
+        expect.objectContaining({
+          table: "messages",
+          from: "message_id",
+          to: "id",
         }),
       ]);
       expect(
@@ -264,6 +301,76 @@ describe("openDatabase", () => {
     });
   });
 
+  it("keys telegram ids and media files on :memory:", () => {
+    withMemory((db) => {
+      insertPeer(db, 1);
+      insertMessage(db, 1, 10);
+      expect(
+        db.prepare<[], { id: number }>("SELECT id FROM messages").get(),
+      ).toEqual({ id: 1 });
+      db.prepare(
+        `INSERT INTO message_tg (tg_chat_id, tg_message_id, message_id)
+         VALUES (?, ?, ?)`,
+      ).run(5, 9, 1);
+      db.prepare(
+        `INSERT INTO message_tg (tg_chat_id, tg_message_id, message_id)
+         VALUES (?, ?, ?)`,
+      ).run(5, 10, 1);
+      expectConstraint(
+        () =>
+          db
+            .prepare(
+              `INSERT INTO message_tg (tg_chat_id, tg_message_id, message_id)
+               VALUES (?, ?, ?)`,
+            )
+            .run(5, 9, 1),
+        "SQLITE_CONSTRAINT_PRIMARYKEY",
+      );
+      expectConstraint(
+        () =>
+          db
+            .prepare(
+              `INSERT INTO message_tg (tg_chat_id, tg_message_id, message_id)
+               VALUES (?, ?, ?)`,
+            )
+            .run(6, 1, 999),
+        "SQLITE_CONSTRAINT_FOREIGNKEY",
+      );
+      db.prepare(
+        `INSERT INTO media_files (
+           message_id, attach_index, rel_path, byte_size, content_type, stored_at
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(1, 0, "media/1/0", 4, "audio/ogg", 50);
+      expectConstraint(
+        () =>
+          db
+            .prepare(
+              `INSERT INTO media_files (
+                 message_id, attach_index, rel_path, byte_size, content_type, stored_at
+               ) VALUES (?, ?, ?, ?, ?, ?)`,
+            )
+            .run(1, 0, "media/1/0", 4, "audio/ogg", 51),
+        "SQLITE_CONSTRAINT_PRIMARYKEY",
+      );
+      expectConstraint(
+        () =>
+          db
+            .prepare(
+              `INSERT INTO media_files (
+                 message_id, attach_index, rel_path, byte_size, content_type, stored_at
+               ) VALUES (?, ?, ?, ?, ?, ?)`,
+            )
+            .run(999, 0, "media/1/0", 4, "audio/ogg", 51),
+        "SQLITE_CONSTRAINT_FOREIGNKEY",
+      );
+      expect(
+        db
+          .prepare<[], { media: string | null }>("SELECT media FROM messages")
+          .get(),
+      ).toEqual({ media: null });
+    });
+  });
+
   it("applies the schema twice without dropping rows", () => {
     withMemory((db) => {
       insertPeer(db, 1);
@@ -353,6 +460,19 @@ describe("openDatabase", () => {
         "tg_message_id",
         "random_id",
       ]);
+      expect(columnNames(db, "message_tg")).toEqual([
+        "tg_chat_id",
+        "tg_message_id",
+        "message_id",
+      ]);
+      expect(columnNames(db, "media_files")).toEqual([
+        "message_id",
+        "attach_index",
+        "rel_path",
+        "byte_size",
+        "content_type",
+        "stored_at",
+      ]);
       expect(columnNames(db, "kv")).toEqual(["key", "value"]);
       expect(
         db
@@ -396,7 +516,7 @@ describe("openDatabase", () => {
     }
   });
 
-  it("opens a previous-schema file and creates peer_reads and summaries", () => {
+  it("opens a previous-schema file and adds media tables beside summaries", () => {
     const root = mkdtempSync(join(tmpdir(), "vk2tg-schema-"));
     const filename = join(root, "bridge.sqlite");
     try {
@@ -445,6 +565,20 @@ describe("openDatabase", () => {
           "tg_chat_id",
           "tg_message_id",
           "random_id",
+          "media",
+        ]);
+        expect(columnNames(db, "message_tg")).toEqual([
+          "tg_chat_id",
+          "tg_message_id",
+          "message_id",
+        ]);
+        expect(columnNames(db, "media_files")).toEqual([
+          "message_id",
+          "attach_index",
+          "rel_path",
+          "byte_size",
+          "content_type",
+          "stored_at",
         ]);
         expect(columnNames(db, "kv")).toEqual(["key", "value"]);
         expect(
@@ -453,8 +587,24 @@ describe("openDatabase", () => {
             .get(),
         ).toEqual({ peer_id: 4 });
         expect(
-          db.prepare<[], { body: string }>("SELECT body FROM messages").get(),
-        ).toEqual({ body: "kept" });
+          db
+            .prepare<[], { body: string; media: string | null }>(
+              "SELECT body, media FROM messages",
+            )
+            .get(),
+        ).toEqual({ body: "kept", media: null });
+        expect(
+          db.prepare<[], { id: number }>("SELECT id FROM messages").get(),
+        ).toEqual({ id: 1 });
+        db.prepare(
+          `INSERT INTO message_tg (tg_chat_id, tg_message_id, message_id)
+           VALUES (7, 8, ?)`,
+        ).run(1);
+        db.prepare(
+          `INSERT INTO media_files (
+             message_id, attach_index, rel_path, byte_size, content_type, stored_at
+           ) VALUES (?, 0, 'media/1/0', 3, 'image/jpeg', 9)`,
+        ).run(1);
         expect(
           db
             .prepare<[], { value: string }>(
@@ -487,6 +637,50 @@ describe("openDatabase", () => {
         ).toEqual({ n: 0 });
       } finally {
         db.close();
+      }
+
+      const again = openDatabase(filename);
+      try {
+        expect(
+          columnNames(again, "messages").filter((name) => name === "media"),
+        ).toEqual(["media"]);
+        expect(
+          again
+            .prepare<[], { body: string; media: string | null }>(
+              "SELECT body, media FROM messages",
+            )
+            .get(),
+        ).toEqual({ body: "kept", media: null });
+        expect(
+          again
+            .prepare<
+              [],
+              { tg_chat_id: number; tg_message_id: number; message_id: number }
+            >(
+              "SELECT tg_chat_id, tg_message_id, message_id FROM message_tg",
+            )
+            .get(),
+        ).toEqual({ tg_chat_id: 7, tg_message_id: 8, message_id: 1 });
+        expect(
+          again
+            .prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM media_files")
+            .get(),
+        ).toEqual({ n: 1 });
+        expect(columnNames(again, "peer_reads")).toEqual([
+          "peer_id",
+          "message_id",
+          "updated_at",
+        ]);
+        expect(columnNames(again, "summaries")).toEqual([
+          "peer_id",
+          "model",
+          "start_message_id",
+          "end_message_id",
+          "body",
+          "created_at",
+        ]);
+      } finally {
+        again.close();
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
