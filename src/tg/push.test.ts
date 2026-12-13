@@ -193,11 +193,15 @@ describe("createPush", () => {
             { text: "Exclude", callback_data: "x:10" },
             { text: "Open", web_app: { url: `${BASE_URL}/?peer=10` } },
           ],
+          [{ text: "Сводка", callback_data: `s:10:${inserted.message.id}` }],
         ]);
-        for (const button of keyboardOf(calls[0])[0] ?? []) {
-          const data = (button as { callback_data?: string }).callback_data;
-          if (data) expect(Buffer.byteLength(data)).toBeLessThanOrEqual(64);
+        for (const row of keyboardOf(calls[0])) {
+          for (const button of row) {
+            const data = (button as { callback_data?: string }).callback_data;
+            if (data) expect(Buffer.byteLength(data)).toBeLessThanOrEqual(64);
+          }
         }
+        expect(Buffer.byteLength(`s:2000000125:${Number.MAX_SAFE_INTEGER}`)).toBeLessThanOrEqual(64);
         expect(stored).toMatchObject({ tgChatId: OWNER_ID, tgMessageId: 501 });
         expect(findMessageByTelegram(db, OWNER_ID, 501)?.id).toBe(inserted.message.id);
         const posted = JSON.stringify(calls[0]?.payload);
@@ -242,8 +246,10 @@ describe("createPush", () => {
           { text: "Exclude", callback_data: "x:-15" },
           { text: "Open", web_app: { url: `${BASE_URL}/?peer=-15` } },
         ],
+        [{ text: "Сводка", callback_data: `s:-15:${inserted.message.id}` }],
       ]);
       expect(Buffer.byteLength("m:2000000001")).toBeLessThanOrEqual(64);
+      expect(Buffer.byteLength(`s:2000000125:${Number.MAX_SAFE_INTEGER}`)).toBeLessThanOrEqual(64);
     });
   });
 
@@ -395,10 +401,12 @@ describe("registerPushCallbacks", () => {
       await bot.handleUpdate(callbackUpdate(1, STRANGER_ID, STRANGER_ID, "m:10"));
       await bot.handleUpdate(callbackUpdate(2, -100, OWNER_ID, "x:10", "group"));
       await bot.handleUpdate(callbackUpdate(3, OWNER_ID, OWNER_ID, "i:10"));
+      await bot.handleUpdate(callbackUpdate(4, OWNER_ID, OWNER_ID, "s:10:1"));
+      await bot.handleUpdate(callbackUpdate(5, OWNER_ID, OWNER_ID, "s:2000000125:9007199254740991"));
 
       expect(getPeer(db, 10)).toMatchObject({ muted: false, excluded: false });
       expect(calls).toEqual([]);
-      expect(seen).toEqual(["i:10"]);
+      expect(seen).toEqual(["i:10", "s:10:1", "s:2000000125:9007199254740991"]);
       expect(bot.isRunning()).toBe(false);
     });
   });
