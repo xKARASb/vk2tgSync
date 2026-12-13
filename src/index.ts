@@ -2,8 +2,8 @@
  * Process entry.
  *
  * Startup: config, database, VK auth with the alert incident handler,
- * Fastify (health, API, static), grammY (owner gate, commands, replies,
- * push buttons, menu button), then the long poll loop through ingest.
+ * Fastify (health, API, static), grammY (owner gate, commands, summary,
+ * replies, push buttons, menu button), then the long poll loop through ingest.
  * The bot object exists before auth so a dead session can message the owner.
  * Polling starts only after HTTP is listening.
  *
@@ -26,11 +26,15 @@ import { readConfig, type Config, type Env } from "./config.js";
 import { bridgeDbPath, openDatabase } from "./db/open.js";
 import { createApiRegistration } from "./http/routes.js";
 import { createServer, listen, type CreateServerOptions } from "./http/server.js";
+import { createGigachat } from "./llm/gigachat.js";
+import type { LlmProvider } from "./llm/provider.js";
+import { summarize, type SummaryWindowRequest } from "./llm/summarize.js";
 import { createAlerts, type AlertIncident } from "./tg/alerts.js";
 import { createBot, type CreateBotOptions } from "./tg/bot.js";
 import { registerCommands } from "./tg/commands.js";
 import { createPush, registerPushCallbacks } from "./tg/push.js";
 import { registerReplies } from "./tg/reply.js";
+import { registerSummary } from "./tg/summary.js";
 import { createAuth } from "./vk/auth.js";
 import { createVkHttp } from "./vk/http.js";
 import { runVkLongPoll, type RunVkLongPollOptions } from "./vk/longpoll.js";
@@ -60,10 +64,17 @@ export interface BridgeOverrides {
   /** Passed to the HTTP server. Omit it to serve `webapp/dist` when that directory exists. */
   staticRoot?: string;
   log?: (message: string) => void;
+  /**
+   * Summary provider. Used only when `config.gigachat.enabled` is true.
+   * Tests pass a fake so boot does not call `createGigachat`.
+   * Omit it and boot builds the client. An empty token ignores this.
+   */
+  llmProvider?: LlmProvider;
 }
 
 export async function startBridge(config: Config, overrides: BridgeOverrides = {}): Promise<Bridge> {
   const secrets = [config.tgBotToken, config.vkCookies];
+  if (config.gigachat.token.length > 0) secrets.push(config.gigachat.token);
   const log = (message: string): void => {
     (overrides.log ?? defaultLog)(redact(message, secrets));
   };
@@ -140,8 +151,26 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
     });
     const methods = createVkMethods({ auth, http, onIncident });
     const outbound = createOutboundSend({ db, vk: methods });
+    // No fetch and no dispatcher: the client builds an undici Agent that ignores HTTP_PROXY.
+    // An empty token skips the client. A test provider is used only while the token is set.
+    const provider = config.gigachat.enabled
+      ? (overrides.llmProvider ??
+          createGigachat({
+            token: config.gigachat.token,
+            model: config.gigachat.model,
+            baseUrl: config.gigachat.baseUrl,
+            timeoutMs: config.gigachat.timeoutMs,
+            signal: controller.signal,
+          }))
+      : null;
+    const summarizeChat =
+      provider === null
+        ? null
+        : (peerId: number, window: SummaryWindowRequest) =>
+            summarize(db, provider, config.gigachat.model, unixSecondsNow(), peerId, window);
     // Handlers are registered before the first await. Polling starts after HTTP is up.
     registerCommands(bot, db);
+    registerSummary(bot, db, summarizeChat);
     registerReplies(bot, db, outbound);
     registerPushCallbacks(bot, db);
     const push = createPush({
@@ -166,6 +195,13 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
           maxAgeSeconds: config.initDataMaxAge,
           outbound,
           history: methods,
+          ...(provider === null
+            ? {}
+            : {
+                model: config.gigachat.model,
+                summarize: ({ peerId, model, now, window }) =>
+                  summarize(db, provider, model, now, peerId, window),
+              }),
         }),
       };
       if (overrides.staticRoot !== undefined) serverOptions.staticRoot = overrides.staticRoot;
@@ -302,6 +338,11 @@ export async function main(env: Env = process.env): Promise<void> {
   const config = readConfig(env);
   const bridge = await startBridge(config);
   installShutdown(() => bridge.stop());
+}
+
+/** Unix seconds. Summary windows use this clock, not milliseconds. */
+function unixSecondsNow(): number {
+  return Math.floor(Date.now() / 1000);
 }
 
 function defaultLog(message: string): void {

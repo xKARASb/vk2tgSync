@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -7,7 +8,9 @@ import type { Bot } from "grammy";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { loadConfig } from "./config.js";
+import { insertMessage } from "./db/messages.js";
 import { bridgeDbPath, openDatabase } from "./db/open.js";
+import { upsertPeer } from "./db/peers.js";
 import type { FastifyInstance } from "fastify";
 import {
   installShutdown,
@@ -15,14 +18,27 @@ import {
   MENU_BUTTON_TEXT,
   startBridge,
   type Bridge,
+  type BridgeOverrides,
 } from "./index.js";
+import { createGigachat, type CreateGigachatOptions } from "./llm/gigachat.js";
+import type { LlmProvider } from "./llm/provider.js";
 import { createBot, type CreateBotOptions } from "./tg/bot.js";
 import { VKME_MINT_URL } from "./vk/auth.js";
+
+vi.mock("./llm/gigachat.js", () => ({
+  createGigachat: vi.fn(() => {
+    throw new Error("createGigachat was called");
+  }),
+}));
 import type { Inbound } from "./vk/events.js";
 import type { RunVkLongPollOptions } from "./vk/longpoll.js";
 
 const TOKEN = "123456:boot-secret-token";
 const COOKIES = "remixdsid=boot-secret-cookie";
+const GIGA_TOKEN = "gigachat-boot-secret-token";
+const CHAT_BODY = "boot-chat-body-secret";
+const FAKE_SUMMARY = "boot-fake-summary-text";
+const SUMMARY_OFF = "Сводка выключена.";
 const OWNER_ID = 424242;
 const USER_AGENT = "BootTestAgent/1.0";
 const PUBLIC_URL = "https://bridge.example";
@@ -57,6 +73,10 @@ const bridges: Bridge[] = [];
 
 afterEach(async () => {
   await Promise.all(bridges.splice(0).map((bridge) => bridge.stop()));
+  vi.mocked(createGigachat).mockReset();
+  vi.mocked(createGigachat).mockImplementation(() => {
+    throw new Error("createGigachat was called");
+  });
 });
 
 describe("main", () => {
@@ -311,10 +331,131 @@ describe("startBridge", () => {
       expect(printed).not.toContain("minted-token");
       expect(logs.some((line) => line.includes("listening on 3210"))).toBe(true);
       expect(network).not.toHaveBeenCalled();
+      expect(vi.mocked(createGigachat)).not.toHaveBeenCalled();
     } finally {
       errSpy.mockRestore();
       outSpy.mockRestore();
       network.mockRestore();
+    }
+  });
+
+  it("leaves summary off when the token is empty and does not create a provider", async () => {
+    let providerCalls = 0;
+    const llmProvider: LlmProvider = {
+      complete: () => {
+        providerCalls += 1;
+        return Promise.resolve({ text: "should-not-run" });
+      },
+    };
+    const boot = await bootStubs({}, { llmProvider });
+    try {
+      const summary = await postSummary(boot.http, 1, { mode: "last", limit: 50 });
+      expect(summary.statusCode).toBe(503);
+      expect(summary.json()).toEqual({ error: SUMMARY_OFF });
+
+      await boot.bot.handleUpdate(commandUpdate("/summary"));
+      const texts = boot.calls
+        .filter((call) => call.method === "sendMessage")
+        .map((call) => call.payload.text);
+      expect(texts).toEqual([SUMMARY_OFF]);
+      expect(providerCalls).toBe(0);
+      expect(vi.mocked(createGigachat)).not.toHaveBeenCalled();
+
+      await boot.bridge.stop();
+      const text = printed(boot);
+      expect(text).not.toContain(TOKEN);
+      expect(text).not.toContain(COOKIES);
+      expect(text).not.toContain("should-not-run");
+      expectNoGigachatFetch(boot.network);
+    } finally {
+      boot.restore();
+    }
+  });
+
+  it("uses the injected provider for a signed summary and does not call GigaChat", async () => {
+    let providerCalls = 0;
+    const llmProvider: LlmProvider = {
+      complete: () => {
+        providerCalls += 1;
+        return Promise.resolve({ text: FAKE_SUMMARY });
+      },
+    };
+    const boot = await bootStubs(
+      { GIGACHAT_TOKEN: GIGA_TOKEN, GIGACHAT_MODEL: "GigaChat-2-Pro" },
+      { llmProvider },
+    );
+    try {
+      insertChat(boot.db, CHAT_BODY);
+      const summary = await postSummary(boot.http, 7, { mode: "last", limit: 50 });
+      expect(summary.statusCode).toBe(200);
+      expect(summary.json()).toMatchObject({ text: FAKE_SUMMARY, cached: false });
+      expect(summary.body).not.toContain(GIGA_TOKEN);
+      expect(summary.body).not.toContain(CHAT_BODY);
+      expect(providerCalls).toBe(1);
+      expect(vi.mocked(createGigachat)).not.toHaveBeenCalled();
+
+      const row = boot.db.prepare("SELECT model, body FROM summaries").get() as {
+        model: string;
+        body: string;
+      };
+      expect(row).toEqual({ model: "GigaChat-2-Pro", body: FAKE_SUMMARY });
+
+      await boot.bridge.stop();
+      const text = printed(boot);
+      expect(text).not.toContain(GIGA_TOKEN);
+      expect(text).not.toContain(TOKEN);
+      expect(text).not.toContain(COOKIES);
+      expect(text).not.toContain(CHAT_BODY);
+      expect(text).not.toContain(FAKE_SUMMARY);
+      expectNoGigachatFetch(boot.network);
+      expect(boot.network).not.toHaveBeenCalled();
+    } finally {
+      boot.restore();
+    }
+  });
+
+  it("calls createGigachat with config and the bridge signal when no provider is injected", async () => {
+    const built: CreateGigachatOptions[] = [];
+    const llmProvider: LlmProvider = {
+      complete: () => Promise.resolve({ text: FAKE_SUMMARY }),
+    };
+    vi.mocked(createGigachat).mockImplementation((options) => {
+      built.push(options);
+      return llmProvider;
+    });
+    const boot = await bootStubs({
+      GIGACHAT_TOKEN: GIGA_TOKEN,
+      GIGACHAT_MODEL: "GigaChat-2-Pro",
+      GIGACHAT_BASE_URL: "https://gigachat.example",
+      GIGACHAT_TIMEOUT_MS: "15000",
+    });
+    try {
+      const options = built[0];
+      if (!options) throw new Error("createGigachat was not called");
+      expect(options).toEqual({
+        token: GIGA_TOKEN,
+        model: "GigaChat-2-Pro",
+        baseUrl: "https://gigachat.example",
+        timeoutMs: 15_000,
+        signal: expect.any(AbortSignal),
+      });
+      expect(options.signal?.aborted).toBe(false);
+
+      insertChat(boot.db, CHAT_BODY);
+      const summary = await postSummary(boot.http, 7, { mode: "last", limit: 50 });
+      expect(summary.statusCode).toBe(200);
+      expect(summary.json()).toMatchObject({ text: FAKE_SUMMARY });
+      expectNoGigachatFetch(boot.network);
+      expect(boot.network).not.toHaveBeenCalled();
+
+      await boot.bridge.stop();
+      expect(options.signal?.aborted).toBe(true);
+      const text = printed(boot);
+      expect(text).not.toContain(GIGA_TOKEN);
+      expect(text).not.toContain(CHAT_BODY);
+      expect(text).not.toContain(FAKE_SUMMARY);
+    } finally {
+      boot.restore();
     }
   });
 });
@@ -331,6 +472,184 @@ describe("start command", () => {
     expect(compose).not.toMatch(/^\s*command:/m);
   });
 });
+
+interface BootHandle {
+  bridge: Bridge;
+  http: FastifyInstance;
+  db: ReturnType<typeof openDatabase>;
+  bot: Bot;
+  calls: ApiCall[];
+  logs: string[];
+  stderr: string[];
+  stdout: string[];
+  network: ReturnType<typeof vi.spyOn>;
+  restore: () => void;
+}
+
+/** Same initData signature as the API route tests. auth_date is the current Unix second. */
+function signedInitData(fields: Record<string, string>, token: string): string {
+  const dataCheckString = Object.keys(fields)
+    .sort()
+    .map((key) => `${key}=${fields[key]}`)
+    .join("\n");
+  const secret = createHmac("sha256", "WebAppData").update(token, "utf8").digest();
+  const hash = createHmac("sha256", secret).update(dataCheckString, "utf8").digest("hex");
+  const query = Object.keys(fields)
+    .sort()
+    .reverse()
+    .map((key) => `${encodeURIComponent(key)}=${encodeURIComponent(fields[key] ?? "")}`)
+    .join("&");
+  return `${query}&hash=${hash}`;
+}
+
+function ownerInitData(token = TOKEN, ownerId = OWNER_ID): string {
+  return signedInitData(
+    {
+      auth_date: String(Math.floor(Date.now() / 1000)),
+      user: JSON.stringify({ id: ownerId, first_name: "Owner" }),
+    },
+    token,
+  );
+}
+
+function insertChat(db: ReturnType<typeof openDatabase>, body: string): void {
+  upsertPeer(db, { peerId: 7, title: "Аня", now: 1_700_000_000 });
+  insertMessage(db, {
+    peerId: 7,
+    vkMessageId: 1,
+    direction: "in",
+    senderName: "Аня",
+    body,
+    createdAt: 1_700_000_000,
+  });
+}
+
+function postSummary(
+  http: FastifyInstance,
+  peerId: number,
+  payload: { mode: "last"; limit: number },
+) {
+  return http.inject({
+    method: "POST",
+    url: `/api/peers/${peerId}/summary`,
+    headers: {
+      authorization: `tma ${ownerInitData()}`,
+      "content-type": "application/json",
+    },
+    payload,
+  });
+}
+
+function printed(boot: BootHandle): string {
+  return [...boot.logs, ...boot.stderr, ...boot.stdout].join("\n");
+}
+
+function expectNoGigachatFetch(network: ReturnType<typeof vi.spyOn>): void {
+  for (const call of network.mock.calls) {
+    const input: unknown = call[0];
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input instanceof Request
+            ? input.url
+            : "";
+    expect(url).not.toContain("api.giga.chat");
+  }
+}
+
+async function bootStubs(
+  extraEnv: Record<string, string>,
+  bridgeOverrides: Pick<BridgeOverrides, "llmProvider"> = {},
+): Promise<BootHandle> {
+  const logs: string[] = [];
+  const stderr: string[] = [];
+  const stdout: string[] = [];
+  const calls: ApiCall[] = [];
+  const errSpy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+    stderr.push(String(chunk));
+    return true;
+  });
+  const outSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+    stdout.push(String(chunk));
+    return true;
+  });
+  const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network"));
+  const restore = (): void => {
+    errSpy.mockRestore();
+    outSpy.mockRestore();
+    network.mockRestore();
+  };
+
+  let http: FastifyInstance | undefined;
+  let database: ReturnType<typeof openDatabase> | undefined;
+  let bot: Bot | undefined;
+  const config = loadConfig({
+    TG_BOT_TOKEN: TOKEN,
+    TG_OWNER_ID: String(OWNER_ID),
+    VK_COOKIES: COOKIES,
+    PUBLIC_BASE_URL: PUBLIC_URL,
+    DOMAIN: "bridge.example",
+    DATA_DIR: path.join(tmpdir(), "vk2tg-boot-summary"),
+    PORT: "3211",
+    VK_USER_AGENT: USER_AGENT,
+    ...extraEnv,
+  });
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("api.giga.chat")) {
+      throw new Error("vk fetch was asked for api.giga.chat");
+    }
+    const headers = new Headers(init?.headers);
+    if (url !== VKME_MINT_URL || headers.get("cookie") !== COOKIES) {
+      return new Response("no", { status: 500 });
+    }
+    return new Response(
+      JSON.stringify([{ access_token: "minted-token", expires: 3600, user_id: 99, profile_type: 0 }]),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+
+  try {
+    const overrides: BridgeOverrides = {
+      fetch: fetchImpl,
+      staticRoot: path.join(tmpdir(), "vk2tg-boot-no-static"),
+      log: (message) => logs.push(message),
+      openDatabase: () => {
+        const db = openDatabase(":memory:");
+        database = db;
+        return db;
+      },
+      createBot: (options) => {
+        bot = stubBot(options, calls);
+        return bot;
+      },
+      listen: async (app) => {
+        http = app;
+        return "stub";
+      },
+      startBot: async () => undefined,
+      stopBot: async () => undefined,
+      runLongPoll: async (options) => {
+        if (options.signal?.aborted || !options.signal) return;
+        await new Promise<void>((resolve) => {
+          options.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    };
+    if (bridgeOverrides.llmProvider) overrides.llmProvider = bridgeOverrides.llmProvider;
+
+    const bridge = await startBridge(config, overrides);
+    bridges.push(bridge);
+    if (!http || !database || !bot) throw new Error("bridge did not wire");
+    return { bridge, http, db: database, bot, calls, logs, stderr, stdout, network, restore };
+  } catch (error) {
+    restore();
+    throw error;
+  }
+}
 
 function stubBot(options: CreateBotOptions, calls: ApiCall[]): Bot {
   const bot = createBot(options);
