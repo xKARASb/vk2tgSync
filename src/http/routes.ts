@@ -1,5 +1,5 @@
 /**
- * Mini App `/api` for the chat list, history, send, and mute/exclude.
+ * Mini App `/api` for the chat list, history, send, mute/exclude, and one-peer summary.
  *
  * Register through `createServer({ registerApi: createApiRegistration(...) })`,
  * which mounts these routes after `/healthz` and before static files.
@@ -12,7 +12,10 @@
  * `POST /api/media/ticket` and `GET /media/...` are registered when `media` is
  * set. The GET route is on the app root and does not use initData.
  * Sending goes through outbound-send. A VK failure is 502 and writes no outbound row.
- * This module does not read the environment and does not touch the network itself.
+ * `POST /peers/:id/summary` calls the optional `summarize` function with the
+ * model string and the `nowSeconds` clock. Without that function, or without a
+ * model string, the route says the feature is off. This module does not read
+ * the environment and does not touch the network itself.
  */
 
 import type Database from "better-sqlite3";
@@ -32,6 +35,9 @@ import {
   type NewMessage,
 } from "../db/messages.js";
 import { getPeer, listPeers, setPeerFlags, type Peer, type PeerFlagPatch } from "../db/peers.js";
+import { InvalidSummaryLimitError, SUMMARY_WINDOW_CAP } from "../db/summaries.js";
+import { LlmProviderError } from "../llm/provider.js";
+import { summaryFailureText, type SummaryResult } from "../llm/summarize.js";
 import { summarizeAttachments } from "../vk/attachments.js";
 import { VkApiError } from "../vk/errors.js";
 import { parseVkEvent, type Inbound } from "../vk/events.js";
@@ -56,6 +62,29 @@ export interface MessageHistory {
   getHistory(input: { peerId: number; count: number }): Promise<{ items: readonly unknown[] }>;
 }
 
+/** Window accepted by `POST /api/peers/:id/summary`. `since` is not part of this route. */
+export type ApiSummaryWindow =
+  | { mode: "unread" }
+  | { mode: "last"; limit: number }
+  | { mode: "hours"; hours: number };
+
+/**
+ * Arguments passed into the injected summary function.
+ * `now` is Unix seconds from `nowSeconds`. `model` is the option string.
+ */
+export interface ApiSummaryRequest {
+  peerId: number;
+  model: string;
+  now: number;
+  window: ApiSummaryWindow;
+}
+
+/**
+ * Injected summary. Tests pass a fake. Boot wraps `summarize` from `src/llm/summarize.ts`.
+ * The route does not import a provider.
+ */
+export type ApiSummarize = (input: ApiSummaryRequest) => Promise<SummaryResult>;
+
 export interface ApiRoutesOptions {
   db: Sqlite;
   botToken: string;
@@ -72,6 +101,16 @@ export interface ApiRoutesOptions {
    * `retentionDays`, not the environment.
    */
   media?: MediaLibrary;
+  /**
+   * Optional. When omitted, `POST /api/peers/:id/summary` says the feature is off.
+   * Other routes do not use it.
+   */
+  summarize?: ApiSummarize;
+  /**
+   * Model name passed into `summarize`. When the function is set and this string
+   * is missing or empty, the summary route says the feature is off.
+   */
+  model?: string;
 }
 
 /** JSON peer. Flags are booleans. `updatedAt` stays in SQLite. */
@@ -107,6 +146,10 @@ const TEXT_EXCLUDED = "Этот чат исключён";
 const TEXT_MISSING = "Чат не найден";
 const TEXT_SEND_FAILED = "Не удалось отправить";
 const TEXT_HISTORY_FAILED = "Не удалось загрузить сообщения";
+const TEXT_SUMMARY_OFF = "Сводка выключена.";
+
+/** The only `hours` value this route accepts. Other intervals are not a button. */
+const SUMMARY_HOURS = 24;
 
 /**
  * Registrar for `createServer`. The promise settles after the `/api` plugin is ready.
@@ -200,6 +243,39 @@ export async function registerApiRoutes(app: FastifyInstance, options: ApiRoutes
           return reply.code(502).send(vkFailure(error, TEXT_SEND_FAILED));
         }
       });
+
+      api.post<{ Params: { id: string } }>("/peers/:id/summary", async (request, reply) => {
+        if (!summaryReady(settings)) {
+          return reply.code(503).send({ error: TEXT_SUMMARY_OFF });
+        }
+        const peerId = parsePeerId(request.params.id);
+        const window = readSummaryWindow(request.body);
+        if (peerId === null || window === null) {
+          return reply.code(400).send({ error: TEXT_BAD_REQUEST });
+        }
+        const peer = getPeer(settings.db, peerId);
+        // Same body as a missing chat, so a hidden id cannot be told apart.
+        if (!peer || peer.excluded) {
+          return reply.code(404).send({ error: TEXT_MISSING });
+        }
+        try {
+          const result = await settings.summarize({
+            peerId,
+            model: settings.model,
+            now: clock(settings),
+            window,
+          });
+          return toSummaryJson(result);
+        } catch (error) {
+          if (error instanceof InvalidSummaryLimitError) {
+            return reply.code(400).send({ error: TEXT_BAD_REQUEST });
+          }
+          if (error instanceof LlmProviderError) {
+            return reply.code(502).send({ error: summaryFailureText(error.kind) });
+          }
+          throw error;
+        }
+      });
     },
     { prefix: "/api" },
   );
@@ -221,6 +297,12 @@ function checkOptions(options: ApiRoutesOptions): ApiRoutesOptions {
   if (options.nowSeconds !== undefined && typeof options.nowSeconds !== "function") {
     throw new TypeError("nowSeconds must be a function");
   }
+  if (options.summarize !== undefined && typeof options.summarize !== "function") {
+    throw new TypeError("summarize must be a function");
+  }
+  if (options.model !== undefined && typeof options.model !== "string") {
+    throw new TypeError("model must be a string");
+  }
   readMediaLibrary(options.media);
   return options;
 }
@@ -235,6 +317,45 @@ function readMediaLibrary(media: MediaLibrary | undefined): void {
   }
   if (typeof media.getById !== "function") throw new TypeError("getById must be a function");
   if (typeof media.fetch !== "function") throw new TypeError("fetch must be a function");
+}
+
+function summaryReady(options: ApiRoutesOptions): options is ApiRoutesOptions & {
+  summarize: ApiSummarize;
+  model: string;
+} {
+  return typeof options.summarize === "function" && typeof options.model === "string" && options.model.length > 0;
+}
+
+function clock(options: ApiRoutesOptions): number {
+  return options.nowSeconds ? options.nowSeconds() : Math.floor(Date.now() / 1000);
+}
+
+function readSummaryWindow(body: unknown): ApiSummaryWindow | null {
+  if (!isRecord(body) || typeof body.mode !== "string") return null;
+  if (body.mode === "unread") return { mode: "unread" };
+  if (body.mode === "last") {
+    if (!isSummaryLimit(body.limit)) return null;
+    return { mode: "last", limit: body.limit };
+  }
+  if (body.mode === "hours") {
+    if (body.hours !== SUMMARY_HOURS) return null;
+    return { mode: "hours", hours: SUMMARY_HOURS };
+  }
+  return null;
+}
+
+function isSummaryLimit(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= SUMMARY_WINDOW_CAP;
+}
+
+function toSummaryJson(result: SummaryResult): SummaryResult {
+  return {
+    text: result.text,
+    startMessageId: result.startMessageId,
+    endMessageId: result.endMessageId,
+    cached: result.cached,
+    truncated: result.truncated,
+  };
 }
 
 function authorized(header: string | string[] | undefined, options: ApiRoutesOptions): boolean {
