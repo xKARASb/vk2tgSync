@@ -14,7 +14,7 @@ RUN npm ci
 COPY . .
 RUN npm run build \
     && if [ -f webapp/vite.config.ts ]; then \
-         ./node_modules/.bin/vite build --config webapp/vite.config.ts --root webapp --outDir dist; \
+         ./node_modules/.bin/vite build --config webapp/vite.config.ts; \
        fi \
     && npm prune --omit=dev \
     && mkdir -p /export/dist /export/webapp \
