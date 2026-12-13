@@ -2,14 +2,16 @@
  * Process entry.
  *
  * Startup: config, database, VK auth with the alert incident handler,
- * Fastify (health, API, static), grammY (owner gate, commands, summary,
- * replies, push buttons, menu button), then the long poll loop through ingest.
+ * Fastify (health, API, media tickets, polls, static), grammY (owner gate,
+ * commands, summary, replies, push buttons, menu button), media cleanup,
+ * then the long poll loop through ingest.
  * The bot object exists before auth so a dead session can message the owner.
  * Polling starts only after HTTP is listening.
  *
- * SIGINT and SIGTERM stop the poll, the bot, and HTTP, and only then close
- * the database. This module and config are the only ones that read the
- * environment.
+ * SIGINT and SIGTERM stop the poll, the bot, HTTP, and media cleanup, and
+ * only then close the database. This module and config are the only ones
+ * that read the environment. Feature modules receive retention, the data
+ * directory, and fetch from here.
  */
 
 import path from "node:path";
@@ -24,11 +26,14 @@ import { createIngest } from "./bridge/ingest.js";
 import { createOutboundSend } from "./bridge/send.js";
 import { readConfig, type Config, type Env } from "./config.js";
 import { bridgeDbPath, openDatabase } from "./db/open.js";
+import { registerPollRoutes } from "./http/polls.js";
 import { createApiRegistration } from "./http/routes.js";
 import { createServer, listen, type CreateServerOptions } from "./http/server.js";
 import { createGigachat } from "./llm/gigachat.js";
 import type { LlmProvider } from "./llm/provider.js";
 import { summarize, type SummaryWindowRequest } from "./llm/summarize.js";
+import { start as startMediaFiles, stop as stopMediaFiles } from "./media/cleanup.js";
+import { readMediaFile } from "./media/store.js";
 import { createAlerts, type AlertIncident } from "./tg/alerts.js";
 import { createBot, type CreateBotOptions } from "./tg/bot.js";
 import { registerCommands } from "./tg/commands.js";
@@ -44,7 +49,7 @@ import { createVkMethods } from "./vk/methods.js";
 export const MENU_BUTTON_TEXT = "Приложение";
 
 export interface Bridge {
-  /** Stop the poll, the bot, and HTTP, then close the database. Idempotent. */
+  /** Stop the poll, the bot, HTTP, and media cleanup, then close the database. Idempotent. */
   stop(): Promise<void>;
 }
 
@@ -97,6 +102,7 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
 
   const shutdown = async (bot: Bot): Promise<void> => {
     log("vk2tg stopping");
+    stopMediaFiles();
     controller.abort();
     await pollTask?.catch((error: unknown) => {
       log(`vk2tg long poll stop failed: ${describe(error)}`);
@@ -173,13 +179,23 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
     registerSummary(bot, db, summarizeChat);
     registerReplies(bot, db, outbound);
     registerPushCallbacks(bot, db);
+    const getById = (vkMessageId: number): Promise<unknown> => methods.getMessageById(vkMessageId);
     const push = createPush({
       ownerId: config.tgOwnerId,
       publicBaseUrl: config.publicBaseUrl,
       db,
       api: bot.api,
+      dataDir: config.dataDir,
+      readMedia: readMediaFile,
     });
-    const ingest = createIngest({ db, names: methods, push });
+    const ingest = createIngest({
+      db,
+      names: methods,
+      push,
+      getById,
+      download: fetchImpl,
+      store: { dataDir: config.dataDir },
+    });
 
     const stop = (): Promise<void> => {
       stopping ??= shutdown(bot);
@@ -188,21 +204,36 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
 
     try {
       const serverOptions: CreateServerOptions = {
-        registerApi: createApiRegistration({
-          db,
-          botToken: config.tgBotToken,
-          ownerId: config.tgOwnerId,
-          maxAgeSeconds: config.initDataMaxAge,
-          outbound,
-          history: methods,
-          ...(provider === null
-            ? {}
-            : {
-                model: config.gigachat.model,
-                summarize: ({ peerId, model, now, window }) =>
-                  summarize(db, provider, model, now, peerId, window),
-              }),
-        }),
+        registerApi: async (app) => {
+          await createApiRegistration({
+            db,
+            botToken: config.tgBotToken,
+            ownerId: config.tgOwnerId,
+            maxAgeSeconds: config.initDataMaxAge,
+            outbound,
+            history: methods,
+            media: {
+              dataDir: config.dataDir,
+              retentionDays: config.mediaRetentionDays,
+              getById,
+              fetch: fetchImpl,
+            },
+            ...(provider === null
+              ? {}
+              : {
+                  model: config.gigachat.model,
+                  summarize: ({ peerId, model, now, window }) =>
+                    summarize(db, provider, model, now, peerId, window),
+                }),
+          })(app);
+          await registerPollRoutes(app, {
+            db,
+            botToken: config.tgBotToken,
+            ownerId: config.tgOwnerId,
+            maxAgeSeconds: config.initDataMaxAge,
+            polls: methods,
+          });
+        },
       };
       if (overrides.staticRoot !== undefined) serverOptions.staticRoot = overrides.staticRoot;
       app = await createServer(serverOptions);
@@ -240,17 +271,27 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
         describe,
       });
 
+      startMediaFiles({
+        db,
+        dataDir: config.dataDir,
+        retentionDays: config.mediaRetentionDays,
+        maxTotalMb: config.mediaMaxTotalMb,
+      });
       log(`vk2tg listening on ${config.port}`);
       handedOff = true;
       return { stop };
     } catch (error) {
       controller.abort();
+      stopMediaFiles();
       await pollTask?.catch(() => undefined);
       await app?.close().catch(() => undefined);
       throw error;
     }
   } finally {
-    if (!handedOff) closeDatabase();
+    if (!handedOff) {
+      stopMediaFiles();
+      closeDatabase();
+    }
   }
 }
 

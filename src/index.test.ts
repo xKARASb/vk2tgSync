@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { tmpdir } from "node:os";
@@ -22,6 +22,8 @@ import {
 } from "./index.js";
 import { createGigachat, type CreateGigachatOptions } from "./llm/gigachat.js";
 import type { LlmProvider } from "./llm/provider.js";
+import * as mediaCleanup from "./media/cleanup.js";
+import { saveMediaFile } from "./media/store.js";
 import { createBot, type CreateBotOptions } from "./tg/bot.js";
 import { VKME_MINT_URL } from "./vk/auth.js";
 
@@ -163,7 +165,7 @@ describe("signals", () => {
 });
 
 describe("startBridge", () => {
-  it("wires the process with stubs and stops poll, bot, HTTP, then the database", async () => {
+  it("wires the process with stubs and stops media cleanup, poll, bot, HTTP, then the database", async () => {
     const logs: string[] = [];
     const order: string[] = [];
     const opened: string[] = [];
@@ -185,8 +187,12 @@ describe("startBridge", () => {
       return true;
     });
     const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network"));
+    const mediaStart = vi.spyOn(mediaCleanup, "start");
+    const mediaStop = vi.spyOn(mediaCleanup, "stop");
 
-    const dataDir = path.join(tmpdir(), "vk2tg-boot-absent");
+    const dataDir = mkdtempSync(path.join(tmpdir(), "vk2tg-boot-"));
+    let expiredFile = "";
+    let freshFile = "";
     const config = loadConfig({
       TG_BOT_TOKEN: TOKEN,
       TG_OWNER_ID: String(OWNER_ID),
@@ -224,6 +230,8 @@ describe("startBridge", () => {
           opened.push(filename);
           const db = openDatabase(":memory:");
           database = db;
+          expiredFile = seedStoredFile(db, dataDir, 7, 1);
+          freshFile = seedStoredFile(db, dataDir, 8, Math.floor(Date.now() / 1000));
           const close = db.close.bind(db);
           db.close = () => {
             order.push("db-stop");
@@ -271,9 +279,23 @@ describe("startBridge", () => {
       const running = poll;
       if (!running || !http || !database || !bot) throw new Error("bridge did not wire");
 
+      expect(config.gigachat.enabled).toBe(false);
+      expect(config.gigachat.token).toBe("");
+      expect(config.mediaRetentionDays).toBe(14);
+      expect(config.mediaMaxTotalMb).toBeNull();
       expect(created).toEqual([{ token: TOKEN, ownerId: OWNER_ID }]);
       expect(opened).toEqual([bridgeDbPath(dataDir)]);
-      expect(fetches).toEqual([{ url: VKME_MINT_URL, cookie: COOKIES, userAgent: USER_AGENT }]);
+      expect(existsSync(expiredFile)).toBe(false);
+      expect(existsSync(freshFile)).toBe(true);
+      const keptFiles = database.prepare("SELECT COUNT(*) AS n FROM media_files").get() as { n: number };
+      expect(keptFiles.n).toBe(1);
+      expect(mediaStart).toHaveBeenCalledTimes(1);
+      expect(mediaStart).toHaveBeenCalledWith({
+        db: database,
+        dataDir,
+        retentionDays: config.mediaRetentionDays,
+        maxTotalMb: config.mediaMaxTotalMb,
+      });
       expect(running.selfId).toBe(99);
       expect(running.userAgent).toBe(USER_AGENT);
       expect(running.db).toBe(database);
@@ -283,6 +305,17 @@ describe("startBridge", () => {
       expect(health.body).toBe("ok");
       const api = await http.inject({ method: "GET", url: "/api/peers" });
       expect(api.statusCode).toBe(401);
+      const polls = await http.inject({ method: "GET", url: "/api/polls/1/0" });
+      expect(polls.statusCode).toBe(401);
+      const ticket = await http.inject({
+        method: "POST",
+        url: "/api/media/ticket",
+        payload: { messageId: 1, index: 0 },
+      });
+      expect(ticket.statusCode).toBe(401);
+      const media = await http.inject({ method: "GET", url: "/media/1/0" });
+      expect(media.statusCode).toBe(401);
+      expect(fetches).toEqual([{ url: VKME_MINT_URL, cookie: COOKIES, userAgent: USER_AGENT }]);
 
       const menu = calls.find((call) => call.method === "setChatMenuButton");
       expect(menu?.payload.chat_id).toBe(OWNER_ID);
@@ -314,14 +347,17 @@ describe("startBridge", () => {
         sentAt: 1_700_000_000,
         text: "hidden",
       };
+      const before = database.prepare("SELECT COUNT(*) AS n FROM messages").get() as { n: number };
       await running.onEvent(deleted);
       const messages = database.prepare("SELECT COUNT(*) AS n FROM messages").get() as { n: number };
-      expect(messages.n).toBe(0);
+      expect(before.n).toBe(2);
+      expect(messages.n).toBe(before.n);
 
       expect(order).toEqual(["bot-start", "poll-start"]);
       await bridge.stop();
       await bridge.stop();
       expect(order).toEqual(["bot-start", "poll-start", "poll-stop", "bot-stop", "http-stop", "db-stop"]);
+      expect(mediaStop).toHaveBeenCalledTimes(1);
       expect(running.signal?.aborted).toBe(true);
       expect(() => database?.prepare("SELECT 1").get()).toThrow();
 
@@ -336,6 +372,9 @@ describe("startBridge", () => {
       errSpy.mockRestore();
       outSpy.mockRestore();
       network.mockRestore();
+      mediaStart.mockRestore();
+      mediaStop.mockRestore();
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 
@@ -649,6 +688,30 @@ async function bootStubs(
     restore();
     throw error;
   }
+}
+
+function seedStoredFile(
+  db: ReturnType<typeof openDatabase>,
+  dataDir: string,
+  peerId: number,
+  storedAt: number,
+): string {
+  db.prepare("INSERT INTO peers (peer_id, updated_at) VALUES (?, ?)").run(peerId, 1);
+  const inserted = db
+    .prepare(
+      `INSERT INTO messages (peer_id, vk_message_id, direction, body, created_at, media)
+       VALUES (?, 1, 'in', 'seed', 1, ?)`,
+    )
+    .run(peerId, '[{"kind":"photo","ownerId":1,"id":2}]');
+  const messageId = Number(inserted.lastInsertRowid);
+  saveMediaFile(db, dataDir, {
+    messageId,
+    attachIndex: 0,
+    bytes: Buffer.from("photo"),
+    contentType: "image/jpeg",
+    storedAt,
+  });
+  return path.join(dataDir, "media", String(messageId), "0");
 }
 
 function stubBot(options: CreateBotOptions, calls: ApiCall[]): Bot {
