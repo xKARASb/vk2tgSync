@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import { getMessages, isAbortError, MESSAGE_PAGE_SIZE, summarizePeer, updatePeer, type SummaryRequest } from "./api";
+import { Attachments, extraBesideMedia } from "./attachments";
 import { Composer } from "./Composer";
 import { sanitizeExtra } from "./extra";
 import { formatTimestamp, timestampDateTime } from "./format";
@@ -214,7 +215,9 @@ export function Conversation({ peer, onBack, onPeer, onActivity }: ConversationP
         ) : null}
         {!loading && messages.length === 0 && !error ? <p className="status">Пока нет сообщений</p> : null}
         {messages.map((message) => {
-          const extra = message.extra ? sanitizeExtra(message.extra) : "";
+          const media = Array.isArray(message.media) ? message.media : [];
+          const rawExtra = message.extra ? extraBesideMedia(message.extra, media) : "";
+          const extra = rawExtra ? sanitizeExtra(rawExtra) : "";
           return (
             <article
               key={message.id}
@@ -225,6 +228,7 @@ export function Conversation({ peer, onBack, onPeer, onActivity }: ConversationP
                 <span className="sender">{message.senderName}</span>
               ) : null}
               {message.body ? <p className="body">{message.body}</p> : null}
+              {media.length > 0 ? <Attachments messageId={message.id} media={media} /> : null}
               {extra ? (
                 <div className="extra" onClick={onExtraClick} dangerouslySetInnerHTML={{ __html: extra }} />
               ) : null}
