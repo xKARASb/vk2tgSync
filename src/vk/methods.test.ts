@@ -250,6 +250,195 @@ describe("createVkMethods", () => {
     expect(rig.incidents).toEqual([]);
   });
 
+  it("returns the raw message from messages.getById on the token host", async () => {
+    const rig = createRig();
+    const message = {
+      id: 55,
+      text: "привет <b>",
+      attachments: [{ type: "photo", photo: { id: 7, owner_id: -3 } }],
+    };
+    rig.tokens.push(webToken());
+    rig.responses.push({ count: 1, items: [message, { id: 56 }] });
+
+    const loaded = await rig.methods.getMessageById(55);
+
+    expect(loaded).toBe(message);
+    expect(rig.httpCalls).toHaveLength(1);
+    expect(rig.httpCalls[0]).toMatchObject({
+      method: "messages.getById",
+      accessToken: WEB_TOKEN,
+      host: "https://api.vk.me",
+      clientId: VKME_APP_ID,
+      params: { message_ids: "55" },
+    });
+    expect(rig.httpCalls[0]?.params).not.toHaveProperty("access_token");
+    expect(rig.httpCalls[0]?.params).not.toHaveProperty("v");
+    expect(rig.httpCalls[0]?.params).not.toHaveProperty("extended");
+    expect(rig.httpCalls[0]?.params).not.toHaveProperty("peer_id");
+  });
+
+  it("rejects a bad message id and an empty getById body", async () => {
+    const rig = createRig();
+    rig.tokens.push(webToken(), webToken());
+    rig.responses.push({ count: 0, items: [] }, { items: [null] });
+
+    await expect(rig.methods.getMessageById(0)).rejects.toThrow(/message id/);
+    await expect(rig.methods.getMessageById(1.5)).rejects.toThrow(/message id/);
+    expect(rig.httpCalls).toHaveLength(0);
+
+    const empty = await rig.methods.getMessageById(9).then(
+      () => {
+        throw new Error("expected a shape error");
+      },
+      (caught: unknown) => caught,
+    );
+    expect(empty).toBeInstanceOf(VkMethodShapeError);
+    expect(empty instanceof Error ? empty.message : "").not.toContain(WEB_TOKEN);
+
+    await expect(rig.methods.getMessageById(9)).rejects.toBeInstanceOf(VkMethodShapeError);
+    expect(rig.httpCalls).toHaveLength(2);
+    expect(rig.incidents).toEqual([]);
+  });
+
+  it("retries messages.getById once on error 5 and uses the new token host", async () => {
+    const rig = createRig();
+    const message = { id: 3, text: "ok" };
+    rig.tokens.push(webToken(), loginToken());
+    rig.responses.push(apiError(5, "User authorization failed"), { count: 1, items: [message] });
+
+    await expect(rig.methods.getMessageById(3)).resolves.toBe(message);
+
+    expect(rig.tokenForces).toEqual([false, true]);
+    expect(rig.httpCalls[0]).toMatchObject({
+      method: "messages.getById",
+      host: "https://api.vk.me",
+      clientId: VKME_APP_ID,
+      accessToken: WEB_TOKEN,
+    });
+    expect(rig.httpCalls[1]).toMatchObject({
+      method: "messages.getById",
+      host: "https://web.api.vk.ru",
+      clientId: VK_WEB_APP_ID,
+      accessToken: LOGIN_TOKEN,
+      params: { message_ids: "3" },
+    });
+    expect(rig.httpCalls).toHaveLength(2);
+    expect(rig.incidents).toEqual([]);
+  });
+
+  it("returns the raw poll from polls.getById", async () => {
+    const rig = createRig();
+    const poll = {
+      id: 9,
+      owner_id: -3,
+      question: "A & B <C>",
+      answers: [{ id: 1, text: "да", votes: 8, rate: 80 }],
+      answer_ids: [1],
+      votes: 10,
+      is_board: 1,
+      embed_hash: "keep-me",
+      users: [{ id: 4 }],
+    };
+    rig.tokens.push(loginToken());
+    rig.responses.push(poll);
+
+    const loaded = await rig.methods.getPollById({ ownerId: -3, pollId: 9, isBoard: true });
+
+    expect(loaded).toBe(poll);
+    expect(rig.httpCalls[0]).toMatchObject({
+      method: "polls.getById",
+      accessToken: LOGIN_TOKEN,
+      host: "https://web.api.vk.ru",
+      clientId: VK_WEB_APP_ID,
+      params: { owner_id: -3, poll_id: 9, is_board: 1 },
+    });
+    expect(rig.httpCalls[0]?.params).not.toHaveProperty("extended");
+    expect(rig.httpCalls[0]?.params).not.toHaveProperty("fields");
+    expect(rig.httpCalls[0]?.params).not.toHaveProperty("friends_count");
+    expect(rig.httpCalls[0]?.params).not.toHaveProperty("access_token");
+  });
+
+  it("rejects bad poll coordinates and a non-object poll body", async () => {
+    const rig = createRig();
+    rig.tokens.push(webToken());
+    rig.responses.push([]);
+
+    await expect(
+      rig.methods.getPollById({ ownerId: 0, pollId: 9, isBoard: false }),
+    ).rejects.toThrow(/owner id/);
+    await expect(
+      rig.methods.getPollById({ ownerId: 4, pollId: -1, isBoard: false }),
+    ).rejects.toThrow(/poll id/);
+    await expect(
+      rig.methods.getPollById({ ownerId: 4, pollId: 9, isBoard: 1 as unknown as boolean }),
+    ).rejects.toThrow(/is_board/);
+    expect(rig.httpCalls).toHaveLength(0);
+
+    const error = await rig.methods.getPollById({ ownerId: 4, pollId: 9, isBoard: false }).then(
+      () => {
+        throw new Error("expected a shape error");
+      },
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(VkMethodShapeError);
+    expect(error instanceof Error ? error.message : "").not.toContain(WEB_TOKEN);
+    expect(rig.httpCalls[0]).toMatchObject({
+      method: "polls.getById",
+      host: "https://api.vk.me",
+      params: { owner_id: 4, poll_id: 9, is_board: 0 },
+    });
+    expect(rig.httpCalls).toHaveLength(1);
+  });
+
+  it("adds and deletes a vote with the same coordinates and answer ids", async () => {
+    const rig = createRig();
+    rig.tokens.push(webToken(), webToken());
+    rig.responses.push(1, "0");
+
+    const vote = { ownerId: -15, pollId: 9, isBoard: false, answerIds: [2, 4] };
+
+    await expect(rig.methods.addVote(vote)).resolves.toBe(1);
+    await expect(rig.methods.deleteVote({ ...vote, isBoard: true, answerIds: [4] })).resolves.toBe(0);
+
+    expect(rig.httpCalls.map((call) => call.method)).toEqual(["polls.addVote", "polls.deleteVote"]);
+    expect(rig.httpCalls[0]).toMatchObject({
+      host: "https://api.vk.me",
+      clientId: VKME_APP_ID,
+      params: { owner_id: -15, poll_id: 9, is_board: 0, answer_ids: "2,4" },
+    });
+    expect(rig.httpCalls[1]).toMatchObject({
+      host: "https://api.vk.me",
+      params: { owner_id: -15, poll_id: 9, is_board: 1, answer_ids: "4" },
+    });
+    expect(rig.httpCalls[0]?.params).not.toHaveProperty("access_token");
+    expect(rig.httpCalls[1]?.params).not.toHaveProperty("v");
+  });
+
+  it("rejects an empty answer list and a vote result other than 0 or 1", async () => {
+    const rig = createRig();
+    rig.tokens.push(webToken());
+    rig.responses.push(2);
+    const vote = { ownerId: 4, pollId: 9, isBoard: false, answerIds: [1] };
+
+    await expect(rig.methods.addVote({ ...vote, answerIds: [] })).rejects.toThrow(/empty/);
+    await expect(rig.methods.deleteVote({ ...vote, answerIds: [0] })).rejects.toThrow(/answer id is invalid/);
+    await expect(rig.methods.addVote({ ...vote, answerIds: [1.5] })).rejects.toThrow(/answer id is invalid/);
+    const tooMany = Array.from({ length: 101 }, (_, index) => index + 1);
+    await expect(rig.methods.deleteVote({ ...vote, answerIds: tooMany })).rejects.toThrow(/too long/);
+    expect(rig.httpCalls).toHaveLength(0);
+
+    const error = await rig.methods.addVote(vote).then(
+      () => {
+        throw new Error("expected a shape error");
+      },
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(VkMethodShapeError);
+    expect(error instanceof Error ? error.message : "").not.toContain(WEB_TOKEN);
+    expect(rig.httpCalls).toHaveLength(1);
+    expect(rig.incidents).toEqual([]);
+  });
+
   it("reads users and groups, including the object form of groups.getById", async () => {
     const rig = createRig();
     rig.tokens.push(webToken(), webToken());
