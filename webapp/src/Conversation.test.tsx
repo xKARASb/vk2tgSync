@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Conversation } from "./Conversation";
-import type { Message, Peer } from "./types";
+import type { MediaItem, Message, Peer } from "./types";
 
 function peer(overrides: Partial<Peer> = {}): Peer {
   return {
@@ -25,6 +25,7 @@ function message(id: number, overrides: Partial<Message> = {}): Message {
     senderName: "Алиса",
     body: `текст ${id}`,
     extra: null,
+    media: null,
     createdAt: 1_700_000_000 + id,
     ...overrides,
   };
@@ -203,5 +204,118 @@ describe("Conversation summary", () => {
     expect(notice.textContent).toBe("Сводка выключена.");
     expect(document.querySelector(".summary")).toBeNull();
     await waitFor(() => expect(screen.getByRole("button", { name: "Непрочитанные" })).toHaveProperty("disabled", false));
+  });
+});
+
+describe("Conversation media", () => {
+  it("draws media from a ticket and does not repeat that kind in extra", async () => {
+    const photo: MediaItem = { kind: "photo", ownerId: 1, id: 2, width: 40, height: 40 };
+    const voice: MediaItem = { kind: "voice", ownerId: 1, id: 3, duration: 2 };
+    const poll: MediaItem = {
+      kind: "poll",
+      ownerId: 1,
+      pollId: 9,
+      question: "Куда идём?",
+      votes: 10,
+      answers: [
+        { id: 1, text: "Дом <a>", votes: 8, rate: 80 },
+        { id: 2, text: "Парк", votes: 2, rate: 20 },
+      ],
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/peers/7/messages" && method === "GET") {
+        return json({
+          messages: [
+            message(1, {
+              body: "старое",
+              media: null,
+              extra: 'фото: <a href="https://cdn.example/old.jpg">фото</a>',
+            }),
+            message(2, {
+              body: "новое",
+              media: [photo, voice, poll],
+              extra: [
+                'фото: <a href="https://cdn.example/new.jpg">фото</a>',
+                "голос",
+                "опрос",
+                'стикер: <a href="https://vk.ru/sticker/1-9-512b">стикер</a>',
+                "клип",
+                "аудио",
+                "<script>alert(1)</script>",
+              ].join("\n"),
+            }),
+          ],
+        });
+      }
+      if (url === "/api/media/ticket" && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as { messageId: number; index: number };
+        return json({
+          url: `/media/${body.messageId}/${body.index}?ticket=t`,
+          expiresAt: 1_700_000_000,
+        });
+      }
+      if (url.startsWith("/media/") && method === "GET") {
+        const headers = new Headers(init?.headers);
+        if (headers.has("Authorization")) throw new Error("ticket src sent tma");
+        return new Response(null, { status: 200 });
+      }
+      throw new Error(`${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    installTelegram();
+    renderChat();
+
+    const oldBubble = (await screen.findByText("старое")).closest("article");
+    expect(oldBubble?.querySelector('a[href="https://cdn.example/old.jpg"]')).not.toBeNull();
+    expect(oldBubble?.querySelector("img")).toBeNull();
+    expect(oldBubble?.querySelector(".extra")?.textContent).toContain("фото");
+
+    const fresh = (await screen.findByText("новое")).closest("article");
+    await waitFor(() => {
+      expect(fresh?.querySelector('img[alt="фото"]')?.getAttribute("src")).toBe("/media/2/0?ticket=t");
+      expect(fresh?.querySelector("audio")?.getAttribute("src")).toBe("/media/2/1?ticket=t");
+    });
+
+    const extra = fresh?.querySelector(".extra");
+    expect(extra?.innerHTML).not.toContain("cdn.example");
+    expect(extra?.innerHTML).not.toContain("alert");
+    expect(extra?.textContent).not.toContain("голос");
+    expect(extra?.textContent).not.toContain("опрос");
+    expect(extra?.textContent).not.toContain("фото");
+    expect(extra?.querySelector('a[href="https://vk.ru/sticker/1-9-512b"]')).not.toBeNull();
+    expect(extra?.textContent).toContain("клип");
+    expect(extra?.textContent).toContain("аудио");
+
+    const pollNode = fresh?.querySelector(".poll");
+    expect(pollNode?.querySelector(".poll-question")?.textContent).toBe("Куда идём?");
+    expect(pollNode?.textContent).toContain("Дом <a>");
+    expect(pollNode?.textContent).toContain("8");
+    expect(pollNode?.textContent).toContain("Голосов: 10");
+    expect(pollNode?.querySelector("button")).toBeNull();
+    expect(pollNode?.querySelector("a")).toBeNull();
+
+    const tickets = fetchMock.mock.calls.filter((call) => String(call[0]) === "/api/media/ticket");
+    expect(tickets).toHaveLength(2);
+    for (const call of tickets) {
+      const init = call[1] as RequestInit;
+      expect(init.method).toBe("POST");
+      expect((init.headers as Record<string, string>).Authorization).toBe("tma query_id=test");
+    }
+    expect(tickets.map((call) => String((call[1] as RequestInit).body))).toEqual([
+      JSON.stringify({ messageId: 2, index: 0 }),
+      JSON.stringify({ messageId: 2, index: 1 }),
+    ]);
+    expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("/api/polls"))).toBe(false);
+    for (const call of fetchMock.mock.calls) {
+      const url = String(call[0]);
+      if (!url.startsWith("/media/")) continue;
+      const headers = new Headers((call[1] as RequestInit | undefined)?.headers);
+      expect(headers.has("Authorization")).toBe(false);
+    }
+    expect(screen.getByRole("button", { name: "Непрочитанные" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Последние 50" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "За сутки" })).toBeTruthy();
   });
 });

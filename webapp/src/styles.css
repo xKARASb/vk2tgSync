@@ -426,6 +426,79 @@ button:disabled {
   opacity: 1;
 }
 
+.attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.attachment-image,
+.attachment-video {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 10px;
+  background: var(--secondary);
+}
+
+.attachment-video.round {
+  width: min(100%, 240px);
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 50%;
+}
+
+.attachment-audio {
+  display: block;
+  width: 100%;
+  max-width: 280px;
+}
+
+.attachment-file {
+  font-weight: 600;
+}
+
+.poll {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 180px;
+}
+
+.poll-question,
+.poll-total {
+  margin: 0;
+}
+
+.poll-question {
+  font-weight: 600;
+}
+
+.poll-options {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.poll-option {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.poll-votes,
+.poll-total {
+  font-variant-numeric: tabular-nums;
+}
+
+.poll-total {
+  font-size: 13px;
+  opacity: 0.75;
+}
+
 .composer {
   flex: none;
   display: flex;

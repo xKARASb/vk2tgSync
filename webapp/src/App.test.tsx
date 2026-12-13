@@ -26,6 +26,7 @@ function message(id: number, overrides: Partial<Message> = {}): Message {
     senderName: "Алиса",
     body: `текст ${id}`,
     extra: null,
+    media: null,
     createdAt: 1_700_000_000 + id,
     ...overrides,
   };
