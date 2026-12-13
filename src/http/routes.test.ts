@@ -464,6 +464,7 @@ describe("GET /api/peers/:id/messages", () => {
           senderName: null,
           body: "first",
           extra: null,
+          media: null,
           createdAt: 20,
         },
       ],
@@ -579,6 +580,7 @@ describe("POST /api/peers/:id/messages", () => {
       senderName: null,
       body: "привет",
       extra: null,
+      media: null,
       createdAt: NOW,
     });
     expect(body).not.toHaveProperty("tgMessageId");
