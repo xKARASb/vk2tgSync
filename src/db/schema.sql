@@ -1,0 +1,38 @@
+CREATE TABLE IF NOT EXISTS peers (
+  peer_id    INTEGER PRIMARY KEY,
+  title      TEXT    NOT NULL DEFAULT '',
+  kind       TEXT    NOT NULL DEFAULT 'user',
+  muted      INTEGER NOT NULL DEFAULT 0,
+  excluded   INTEGER NOT NULL DEFAULT 0,
+  last_text  TEXT,
+  last_at    INTEGER,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id            INTEGER PRIMARY KEY,
+  peer_id       INTEGER NOT NULL REFERENCES peers(peer_id),
+  vk_message_id INTEGER NOT NULL,
+  direction     TEXT    NOT NULL,
+  sender_vk_id  INTEGER,
+  sender_name   TEXT,
+  body          TEXT    NOT NULL,
+  extra         TEXT,
+  created_at    INTEGER NOT NULL,
+  tg_chat_id    INTEGER,
+  tg_message_id INTEGER,
+  random_id     INTEGER,
+  UNIQUE (peer_id, vk_message_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS messages_tg
+  ON messages (tg_chat_id, tg_message_id)
+  WHERE tg_message_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS messages_peer_time
+  ON messages (peer_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS kv (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
