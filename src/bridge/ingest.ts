@@ -12,16 +12,32 @@
  * pushed only when the peer is neither muted nor excluded, and the Telegram
  * id is written on that row so a reply can find the dialog. When the name
  * was not learned, the header is the peer id and the push is not deferred.
- * This module does not read the environment and does not touch the network.
+ *
+ * Before the insert, attachments become the stable media model. The column
+ * gets that model and not a download URL. `extra` is still
+ * `summarizeAttachments`. When `getById` is passed, `resolveMedia` may load
+ * the message once. After a new row is stored, voice, photo, video (including
+ * a circle), sticker, graffiti, and doc are downloaded within that kind's cap
+ * and saved. A poll is not a file. A known size above the cap, or a download
+ * error, leaves the row and writes no file. A UNIQUE repeat downloads nothing.
+ * Outgoing rows keep the file and are not pushed. Push receives the row id
+ * and the model, not a URL.
+ *
+ * This module does not read the environment. `getById`, `download`, and the
+ * store are passed in. Tests stub them and do not use the network.
  */
 
 import type Database from "better-sqlite3";
 
 import { insertMessage, type Message } from "../db/messages.js";
 import { upsertPeer, type Peer } from "../db/peers.js";
-import type { Push } from "../tg/push.js";
+import { saveMediaFile } from "../media/store.js";
+import type { Push, PushInput } from "../tg/push.js";
 import { summarizeAttachments } from "../vk/attachments.js";
+import { downloadBytes } from "../vk/download.js";
 import type { Inbound } from "../vk/events.js";
+import { parseMedia, type MediaModel, type ParsedMedia } from "../vk/media.js";
+import { resolveMedia } from "../vk/resolve-media.js";
 
 type Sqlite = Database.Database;
 
@@ -31,13 +47,34 @@ export interface IngestNames {
   resolveSenderName(senderVkId: number): Promise<string>;
 }
 
+/**
+ * Where a saved attachment goes. `save` defaults to `saveMediaFile`.
+ * The caller passes `dataDir`. This module does not read `DATA_DIR`.
+ */
+export interface IngestMediaStore {
+  dataDir: string;
+  save?: typeof saveMediaFile;
+}
+
 export interface CreateIngestOptions {
   db: Sqlite;
   names: IngestNames;
   /** `createPush` satisfies this. */
   push: Pick<Push, "send">;
-  /** Unix seconds for peer `updated_at`. Defaults to the current time. */
+  /** Unix seconds for peer `updated_at` and `media_files.stored_at`. Defaults to the current time. */
   now?: () => number;
+  /**
+   * `messages.getById` for one VK message id. When set, `resolveMedia` may
+   * call it once before the insert. When omitted, the event is parsed as it is.
+   */
+  getById?: (vkMessageId: number) => Promise<unknown>;
+  /**
+   * `fetch` for `downloadBytes`. Files are kept only when this and `store`
+   * are both set. The request sends no cookie and no token.
+   */
+  download?: typeof fetch;
+  /** `saveMediaFile` target. Tests pass a stub. */
+  store?: IngestMediaStore;
 }
 
 export type IngestReason = "deleted" | "service" | "duplicate" | "outgoing" | "muted" | "excluded";
@@ -76,6 +113,8 @@ export function createIngest(options: CreateIngestOptions): Ingest {
       }
 
       const fragments = attachmentFragments(event.attachments, event.peerId);
+      const parsed = await incomingMedia(event, options.getById);
+      const models = parsed.map((item) => item.model);
       const inserted = insertMessage(
         db,
         {
@@ -86,6 +125,7 @@ export function createIngest(options: CreateIngestOptions): Ingest {
           senderName,
           body: event.text,
           extra: fragments.length > 0 ? fragments.join("\n") : null,
+          media: models.length > 0 ? JSON.stringify(models) : null,
           createdAt: event.sentAt,
           randomId: event.randomId ?? null,
         },
@@ -95,6 +135,7 @@ export function createIngest(options: CreateIngestOptions): Ingest {
       if (!inserted.inserted) {
         return { action: "stored", reason: "duplicate", message: inserted.message };
       }
+      await keepFiles(db, inserted.message.id, parsed, stamp, options.download, options.store);
       if (event.outgoing) {
         return { action: "stored", reason: "outgoing", message: inserted.message };
       }
@@ -105,14 +146,19 @@ export function createIngest(options: CreateIngestOptions): Ingest {
         return { action: "stored", reason: "muted", message: inserted.message };
       }
 
-      const message = await push.send({
-        messageRowId: inserted.message.id,
-        peerId: event.peerId,
-        title: headerTitle(peer, event.peerId),
-        senderName: senderLabel(senderName, event.senderVkId, event.peerId),
-        text: event.text,
-        attachments: fragments,
-      });
+      const message = await push.send(
+        withMediaModel(
+          {
+            messageRowId: inserted.message.id,
+            peerId: event.peerId,
+            title: headerTitle(peer, event.peerId),
+            senderName: senderLabel(senderName, event.senderVkId, event.peerId),
+            text: event.text,
+            attachments: fragments,
+          },
+          models,
+        ),
+      );
       return { action: "pushed", message };
     },
   };
@@ -171,6 +217,121 @@ function senderLabel(name: string | null, senderVkId: number | undefined, peerId
 
 function attachmentFragments(attachments: unknown, peerId: number): string[] {
   return summarizeAttachments(attachments, peerId).fragments.filter((line) => line.length > 0);
+}
+
+/** `resolveMedia` when `getById` is configured. Otherwise parse the event as it arrived. */
+async function incomingMedia(
+  event: Inbound,
+  getById: CreateIngestOptions["getById"],
+): Promise<ParsedMedia[]> {
+  if (!getById) return parseMedia(event.attachments);
+  return resolveMedia({
+    attachments: event.attachments,
+    vkMessageId: event.vkMessageId,
+    getById,
+  });
+}
+
+/**
+ * Push keeps its current fields. The model rides along when `PushInput`
+ * grows an optional `media` field, and is already on the object for that
+ * reader. A download URL is not one of the fields.
+ */
+function withMediaModel(input: PushInput, models: readonly MediaModel[]): PushInput {
+  if (models.length === 0) return input;
+  const payload: PushInput & { media: readonly MediaModel[] } = { ...input, media: models };
+  return payload;
+}
+
+const MIB = 1024 * 1024;
+/** voice, video, video_message, doc, and sticker. */
+const CAP_FILE = 50 * MIB;
+/** photo and graffiti. */
+const CAP_IMAGE = 10 * MIB;
+
+/**
+ * Byte cap for a file kind. A poll is not a file. `video_message` is stored
+ * as `kind: "video"` and uses the file cap.
+ */
+function byteCap(model: MediaModel): number | undefined {
+  switch (model.kind) {
+    case "voice":
+    case "video":
+    case "sticker":
+    case "doc":
+      return CAP_FILE;
+    case "photo":
+    case "graffiti":
+      return CAP_IMAGE;
+    case "poll":
+      return undefined;
+    default: {
+      const unexpected: never = model;
+      return unexpected;
+    }
+  }
+}
+
+/**
+ * Byte length already on the model. `doc.size` is that length. A video has
+ * no byte length on the model; `downloadBytes` applies the cap to
+ * Content-Length and the body.
+ */
+function declaredBytes(model: MediaModel): number | undefined {
+  if (model.kind === "doc") return model.size;
+  return undefined;
+}
+
+/**
+ * Download each file attachment and save it. A duplicate row never reaches
+ * this. One failure does not remove the message or the other files.
+ */
+async function keepFiles(
+  db: Sqlite,
+  messageId: number,
+  parsed: readonly ParsedMedia[],
+  storedAt: number,
+  download: CreateIngestOptions["download"],
+  store: CreateIngestOptions["store"],
+): Promise<void> {
+  if (!download || !store) return;
+  const save = store.save ?? saveMediaFile;
+  for (let index = 0; index < parsed.length; index += 1) {
+    const item = parsed[index];
+    if (!item) continue;
+    try {
+      await keepOne(db, store.dataDir, save, messageId, index, item, storedAt, download);
+    } catch {
+      // The message row stays. This attachment has no file.
+    }
+  }
+}
+
+async function keepOne(
+  db: Sqlite,
+  dataDir: string,
+  save: typeof saveMediaFile,
+  messageId: number,
+  index: number,
+  item: ParsedMedia,
+  storedAt: number,
+  download: typeof fetch,
+): Promise<void> {
+  const cap = byteCap(item.model);
+  if (cap === undefined) return;
+  const declared = declaredBytes(item.model);
+  if (declared !== undefined && declared > cap) return;
+  const url = item.downloadUrl;
+  if (url === undefined || url.length === 0) return;
+  const file = await downloadBytes(url, { fetch: download, limit: cap });
+  save(db, dataDir, {
+    messageId,
+    attachIndex: index,
+    bytes: file.bytes,
+    contentType: file.contentType,
+    storedAt,
+    kind: item.model.kind,
+  });
 }
 
 function requireNow(value: number): number {
