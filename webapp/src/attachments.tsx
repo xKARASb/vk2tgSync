@@ -8,8 +8,8 @@ import type { DocMedia, MediaItem } from "./types";
  *
  * A file address comes from POST `/api/media/ticket`, which sends the `tma`
  * header. The returned path is used as `src` or `href`, so that request does
- * not send the header. Polls render the stored snapshot and do not call
- * `/api/polls`.
+ * not send the header. A poll receives the row id and attachment index and
+ * loads its own snapshot.
  */
 
 const FILE_KINDS = new Set<MediaItem["kind"]>(["voice", "photo", "video", "sticker", "graffiti", "doc"]);
@@ -64,7 +64,7 @@ export function Attachments({ messageId, media }: { messageId: number; media: re
 }
 
 function Attachment({ messageId, index, item }: { messageId: number; index: number; item: MediaItem }) {
-  if (item.kind === "poll") return <Poll poll={item} />;
+  if (item.kind === "poll") return <Poll poll={item} messageId={messageId} index={index} />;
   if (!FILE_KINDS.has(item.kind)) return null;
   return (
     <TicketSrc messageId={messageId} index={index}>

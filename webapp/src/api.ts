@@ -1,4 +1,4 @@
-import type { Message, Peer } from "./types";
+import type { Message, Peer, PollMedia } from "./types";
 
 export const MESSAGE_PAGE_SIZE = 40;
 
@@ -87,6 +87,27 @@ export function summarizePeer(initData: string, peerId: number, body: SummaryReq
   return apiRequest(initData, `/api/peers/${peerId}/summary`, {
     method: "POST",
     body,
+  });
+}
+
+/** Fresh snapshot for one poll attachment. The path is the message row, not `ownerId`. */
+export function getPoll(initData: string, messageId: number, index: number, signal?: AbortSignal): Promise<PollMedia> {
+  return apiRequest(initData, `/api/polls/${messageId}/${index}`, { signal });
+}
+
+/**
+ * Replace the vote on one poll. `answerIds` is every chosen option.
+ * `messageId` and `index` name the row. `ownerId` is not sent.
+ */
+export function votePoll(
+  initData: string,
+  messageId: number,
+  index: number,
+  answerIds: readonly number[],
+): Promise<PollMedia> {
+  return apiRequest(initData, "/api/polls/vote", {
+    method: "POST",
+    body: { messageId, index, answerIds: [...answerIds] },
   });
 }
 
