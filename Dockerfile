@@ -26,7 +26,8 @@ FROM node:22-bookworm-slim
 
 ENV NODE_ENV=production \
     PORT=3000 \
-    DATA_DIR=/data
+    DATA_DIR=/data \
+    NODE_EXTRA_CA_CERTS=/app/certs/russian_trusted_ca.pem
 
 WORKDIR /app
 
@@ -34,6 +35,8 @@ COPY package.json package-lock.json ./
 COPY --from=build /export/node_modules ./node_modules
 COPY --from=build /export/dist ./dist
 COPY --from=build /export/webapp ./webapp
+# Публичная цепочка НУЦ Минцифры. Файл из репозитория, не скачивается при сборке.
+COPY certs/russian_trusted_ca.pem /app/certs/russian_trusted_ca.pem
 
 RUN mkdir -p /data
 
