@@ -8,6 +8,7 @@ import {
   DEFAULT_GIGACHAT_MODEL,
   DEFAULT_GIGACHAT_TIMEOUT_MS,
   DEFAULT_INITDATA_MAX_AGE,
+  DEFAULT_MEDIA_RETENTION_DAYS,
   DEFAULT_PORT,
   DEFAULT_VK_API_VERSION,
   DEFAULT_VK_USER_AGENT,
@@ -64,6 +65,8 @@ describe("loadConfig", () => {
         baseUrl: DEFAULT_GIGACHAT_BASE_URL,
         timeoutMs: DEFAULT_GIGACHAT_TIMEOUT_MS,
       },
+      mediaRetentionDays: DEFAULT_MEDIA_RETENTION_DAYS,
+      mediaMaxTotalMb: null,
     });
     expect(DEFAULT_VK_API_VERSION).toBe("5.291");
     expect(DEFAULT_DATA_DIR).toBe("/data");
@@ -73,6 +76,7 @@ describe("loadConfig", () => {
     expect(DEFAULT_GIGACHAT_MODEL).toBe("GigaChat-2");
     expect(DEFAULT_GIGACHAT_BASE_URL).toBe("https://api.giga.chat");
     expect(DEFAULT_GIGACHAT_TIMEOUT_MS).toBe(60000);
+    expect(DEFAULT_MEDIA_RETENTION_DAYS).toBe(14);
   });
 
   it("treats blank optional values as defaults and trims the rest", () => {
@@ -92,6 +96,8 @@ describe("loadConfig", () => {
         GIGACHAT_MODEL: "  ",
         GIGACHAT_BASE_URL: "",
         GIGACHAT_TIMEOUT_MS: " ",
+        MEDIA_RETENTION_DAYS: "",
+        MEDIA_MAX_TOTAL_MB: "   ",
       }),
     );
 
@@ -112,6 +118,8 @@ describe("loadConfig", () => {
       baseUrl: DEFAULT_GIGACHAT_BASE_URL,
       timeoutMs: DEFAULT_GIGACHAT_TIMEOUT_MS,
     });
+    expect(config.mediaRetentionDays).toBe(DEFAULT_MEDIA_RETENTION_DAYS);
+    expect(config.mediaMaxTotalMb).toBeNull();
   });
 
   it("keeps explicit optional values", () => {
@@ -128,6 +136,8 @@ describe("loadConfig", () => {
           GIGACHAT_MODEL: "GigaChat-2-Max",
           GIGACHAT_BASE_URL: "https://gigachat.example",
           GIGACHAT_TIMEOUT_MS: "15000",
+          MEDIA_RETENTION_DAYS: "  30  ",
+          MEDIA_MAX_TOTAL_MB: "\n256\n",
         }),
       ),
     ).toMatchObject({
@@ -145,6 +155,8 @@ describe("loadConfig", () => {
         baseUrl: "https://gigachat.example",
         timeoutMs: 15000,
       },
+      mediaRetentionDays: 30,
+      mediaMaxTotalMb: 256,
     });
   });
 
@@ -312,6 +324,54 @@ describe("loadConfig", () => {
     expect(error.message).not.toContain(baseUrl);
   });
 
+  it.each(["0", "-1", "1.5", "14.0", "1e2", "abc", "014", "+14", "9007199254740993"])(
+    "rejects MEDIA_RETENTION_DAYS %j without printing the value",
+    (days) => {
+      const error = expectError(validEnv({ MEDIA_RETENTION_DAYS: days, GIGACHAT_TOKEN: GIGA_TOKEN }));
+      expect(error.variables).toEqual(["MEDIA_RETENTION_DAYS"]);
+      expect(error.message).toBe("MEDIA_RETENTION_DAYS");
+      expect(error.message).not.toContain(days);
+      expect(error.message).not.toContain(GIGA_TOKEN);
+      expect(error.message).not.toContain(TOKEN);
+    },
+  );
+
+  it.each(["0", "-2", "1.5", "8.0", "1e2", "lots", "08", "+4", "9007199254740993"])(
+    "rejects MEDIA_MAX_TOTAL_MB %j without printing the value",
+    (cap) => {
+      const error = expectError(validEnv({ MEDIA_MAX_TOTAL_MB: cap, GIGACHAT_TOKEN: GIGA_TOKEN }));
+      expect(error.variables).toEqual(["MEDIA_MAX_TOTAL_MB"]);
+      expect(error.message).toBe("MEDIA_MAX_TOTAL_MB");
+      expect(error.message).not.toContain(cap);
+      expect(error.message).not.toContain(GIGA_TOKEN);
+    },
+  );
+
+  it("accepts the smallest positive media settings", () => {
+    expect(
+      loadConfig(validEnv({ MEDIA_RETENTION_DAYS: "1", MEDIA_MAX_TOTAL_MB: "1" })),
+    ).toMatchObject({
+      mediaRetentionDays: 1,
+      mediaMaxTotalMb: 1,
+    });
+  });
+
+  it("names both bad media settings and not the values or the token", () => {
+    const error = expectError(
+      validEnv({
+        GIGACHAT_TOKEN: GIGA_TOKEN,
+        MEDIA_RETENTION_DAYS: "fourteen",
+        MEDIA_MAX_TOTAL_MB: "lots",
+      }),
+    );
+    expect(error.variables).toEqual(["MEDIA_RETENTION_DAYS", "MEDIA_MAX_TOTAL_MB"]);
+    expect(error.message).toBe("MEDIA_RETENTION_DAYS\nMEDIA_MAX_TOTAL_MB");
+    expect(error.message).not.toContain("fourteen");
+    expect(error.message).not.toContain("lots");
+    expect(error.message).not.toContain(GIGA_TOKEN);
+    expect(error.message).not.toContain(TOKEN);
+  });
+
   it("names both bad GigaChat settings and not the token", () => {
     const error = expectError(
       validEnv({
@@ -362,6 +422,48 @@ describe("readConfig", () => {
       expect(printed).not.toContain(TOKEN);
       expect(printed).not.toContain(COOKIES);
       expect(printed).not.toContain("nope");
+    } finally {
+      write.mockRestore();
+      exit.mockRestore();
+    }
+  });
+
+  it("prints only MEDIA_RETENTION_DAYS and exits 1", () => {
+    const chunks: string[] = [];
+    const write = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      chunks.push(String(chunk));
+      return true;
+    });
+    const exit = vi.spyOn(process, "exit").mockImplementation((code?: string | number | null): never => {
+      throw new Error(`exit:${String(code)}`);
+    });
+    try {
+      expect(() => readConfig(validEnv({ MEDIA_RETENTION_DAYS: "0" }))).toThrow("exit:1");
+      const printed = chunks.join("");
+      expect(printed).toBe("MEDIA_RETENTION_DAYS\n");
+      expect(printed).not.toContain("0");
+      expect(printed).not.toContain(TOKEN);
+    } finally {
+      write.mockRestore();
+      exit.mockRestore();
+    }
+  });
+
+  it("prints only MEDIA_MAX_TOTAL_MB and not the value", () => {
+    const chunks: string[] = [];
+    const write = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      chunks.push(String(chunk));
+      return true;
+    });
+    const exit = vi.spyOn(process, "exit").mockImplementation((code?: string | number | null): never => {
+      throw new Error(`exit:${String(code)}`);
+    });
+    try {
+      expect(() => readConfig(validEnv({ MEDIA_MAX_TOTAL_MB: "-3" }))).toThrow("exit:1");
+      const printed = chunks.join("");
+      expect(printed).toBe("MEDIA_MAX_TOTAL_MB\n");
+      expect(printed).not.toContain("-3");
+      expect(printed).not.toContain(TOKEN);
     } finally {
       write.mockRestore();
       exit.mockRestore();

@@ -7,6 +7,8 @@ export const DEFAULT_PORT = 3000;
 export const DEFAULT_GIGACHAT_MODEL = "GigaChat-2";
 export const DEFAULT_GIGACHAT_BASE_URL = "https://api.giga.chat";
 export const DEFAULT_GIGACHAT_TIMEOUT_MS = 60000;
+/** Days a stored attachment stays on disk when MEDIA_RETENTION_DAYS is empty. */
+export const DEFAULT_MEDIA_RETENTION_DAYS = 14;
 
 const MIN_GIGACHAT_TIMEOUT_MS = 1000;
 const MAX_GIGACHAT_TIMEOUT_MS = 180000;
@@ -37,6 +39,10 @@ export type Config = {
   initDataMaxAge: number;
   port: number;
   gigachat: GigaChatConfig;
+  /** Positive day count. Empty MEDIA_RETENTION_DAYS becomes 14. */
+  mediaRetentionDays: number;
+  /** Positive megabyte cap. Null when MEDIA_MAX_TOTAL_MB is empty: no size cap. */
+  mediaMaxTotalMb: number | null;
 };
 
 export class ConfigError extends Error {
@@ -73,6 +79,14 @@ export function loadConfig(env: Env): Config {
   );
   const port = readOptionalInt(env.PORT, "PORT", DEFAULT_PORT, parsePort, problems);
   const gigachat = readGigaChat(env, problems);
+  const mediaRetentionDays = readOptionalInt(
+    env.MEDIA_RETENTION_DAYS,
+    "MEDIA_RETENTION_DAYS",
+    DEFAULT_MEDIA_RETENTION_DAYS,
+    parsePositiveInteger,
+    problems,
+  );
+  const mediaMaxTotalMb = readPositiveOrEmpty(env.MEDIA_MAX_TOTAL_MB, "MEDIA_MAX_TOTAL_MB", problems);
 
   if (
     problems.length > 0 ||
@@ -83,7 +97,9 @@ export function loadConfig(env: Env): Config {
     domain === undefined ||
     initDataMaxAge === undefined ||
     port === undefined ||
-    gigachat === undefined
+    gigachat === undefined ||
+    mediaRetentionDays === undefined ||
+    mediaMaxTotalMb === undefined
   ) {
     throw new ConfigError(problems);
   }
@@ -100,6 +116,8 @@ export function loadConfig(env: Env): Config {
     initDataMaxAge,
     port,
     gigachat,
+    mediaRetentionDays,
+    mediaMaxTotalMb,
   };
 }
 
@@ -214,6 +232,22 @@ function readGigaChatBaseUrl(raw: string | undefined, problems: string[]): strin
   return parsed.origin;
 }
 
+/** Empty means no cap (null). A present value must be an integer greater than zero. */
+function readPositiveOrEmpty(
+  raw: string | undefined,
+  name: string,
+  problems: string[],
+): number | null | undefined {
+  const value = optionalString(raw);
+  if (value === undefined) return null;
+  const parsed = parsePositiveInteger(value);
+  if (parsed === undefined) {
+    problems.push(name);
+    return undefined;
+  }
+  return parsed;
+}
+
 function readOptionalInt(
   raw: string | undefined,
   name: string,
@@ -242,6 +276,14 @@ function optionalString(value: string | undefined): string | undefined {
 }
 
 function parseOwnerId(value: string): number | undefined {
+  if (!/^[1-9]\d*$/.test(value)) {
+    return undefined;
+  }
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function parsePositiveInteger(value: string): number | undefined {
   if (!/^[1-9]\d*$/.test(value)) {
     return undefined;
   }
