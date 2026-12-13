@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
-import { getMessages, isAbortError, MESSAGE_PAGE_SIZE, updatePeer } from "./api";
+import { getMessages, isAbortError, MESSAGE_PAGE_SIZE, summarizePeer, updatePeer, type SummaryRequest } from "./api";
 import { Composer } from "./Composer";
 import { sanitizeExtra } from "./extra";
 import { formatTimestamp, timestampDateTime } from "./format";
@@ -23,6 +23,11 @@ export function Conversation({ peer, onBack, onPeer, onActivity }: ConversationP
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<"mute" | "exclude" | null>(null);
+  const [summaryText, setSummaryText] = useState<string | null>(null);
+  const [summaryPending, setSummaryPending] = useState(false);
+  const summaryPendingRef = useRef(false);
+  const peerIdRef = useRef(peer.peerId);
+  peerIdRef.current = peer.peerId;
   const threadRef = useRef<HTMLDivElement>(null);
   const scrollMode = useRef<"bottom" | "keep">("bottom");
   const scrollAnchor = useRef(0);
@@ -34,6 +39,9 @@ export function Conversation({ peer, onBack, onPeer, onActivity }: ConversationP
     setError(null);
     setMessages([]);
     setHasMore(false);
+    summaryPendingRef.current = false;
+    setSummaryPending(false);
+    setSummaryText(null);
     scrollMode.current = "bottom";
     void (async () => {
       try {
@@ -100,6 +108,27 @@ export function Conversation({ peer, onBack, onPeer, onActivity }: ConversationP
     }
   }
 
+  async function requestSummary(body: SummaryRequest) {
+    if (summaryPendingRef.current) return;
+    const peerId = peer.peerId;
+    summaryPendingRef.current = true;
+    setSummaryPending(true);
+    setActionError(null);
+    try {
+      const result = await summarizePeer(readInitData(), peerId, body);
+      if (peerIdRef.current !== peerId) return;
+      setSummaryText(result.text);
+    } catch (caught) {
+      if (peerIdRef.current !== peerId) return;
+      setActionError(caught instanceof Error && caught.message ? caught.message : "Не удалось получить сводку");
+    } finally {
+      if (peerIdRef.current === peerId) {
+        summaryPendingRef.current = false;
+        setSummaryPending(false);
+      }
+    }
+  }
+
   function onExtraClick(event: MouseEvent<HTMLDivElement>) {
     const target = event.target;
     if (!(target instanceof Element)) return;
@@ -139,8 +168,33 @@ export function Conversation({ peer, onBack, onPeer, onActivity }: ConversationP
           >
             Исключить
           </button>
+          <button
+            type="button"
+            className="action"
+            disabled={summaryPending}
+            onClick={() => void requestSummary({ mode: "unread" })}
+          >
+            Непрочитанные
+          </button>
+          <button
+            type="button"
+            className="action"
+            disabled={summaryPending}
+            onClick={() => void requestSummary({ mode: "last", limit: 50 })}
+          >
+            Последние 50
+          </button>
+          <button
+            type="button"
+            className="action"
+            disabled={summaryPending}
+            onClick={() => void requestSummary({ mode: "hours", hours: 24 })}
+          >
+            За сутки
+          </button>
         </div>
       </header>
+      {summaryText != null ? <p className="summary">{summaryText}</p> : null}
       <div className="thread" ref={threadRef}>
         {hasMore ? (
           <button type="button" className="earlier" disabled={loadingOlder} onClick={() => void loadOlder()}>

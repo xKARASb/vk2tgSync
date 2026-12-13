@@ -70,6 +70,26 @@ export function updatePeer(
   });
 }
 
+export type SummaryRequest =
+  | { mode: "unread" }
+  | { mode: "last"; limit: number }
+  | { mode: "hours"; hours: number };
+
+export type SummaryResult = {
+  text: string;
+  startMessageId: number | null;
+  endMessageId: number | null;
+  cached: boolean;
+  truncated: boolean;
+};
+
+export function summarizePeer(initData: string, peerId: number, body: SummaryRequest): Promise<SummaryResult> {
+  return apiRequest(initData, `/api/peers/${peerId}/summary`, {
+    method: "POST",
+    body,
+  });
+}
+
 export function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
