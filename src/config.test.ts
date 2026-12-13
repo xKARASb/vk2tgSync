@@ -4,6 +4,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ConfigError,
   DEFAULT_DATA_DIR,
+  DEFAULT_GIGACHAT_BASE_URL,
+  DEFAULT_GIGACHAT_MODEL,
+  DEFAULT_GIGACHAT_TIMEOUT_MS,
   DEFAULT_INITDATA_MAX_AGE,
   DEFAULT_PORT,
   DEFAULT_VK_API_VERSION,
@@ -14,6 +17,7 @@ import {
 
 const TOKEN = "token-secret-value";
 const COOKIES = "cookie-secret-value";
+const GIGA_TOKEN = "giga-opaque-key-91af";
 
 function validEnv(
   overrides: Record<string, string | undefined> = {},
@@ -53,12 +57,22 @@ describe("loadConfig", () => {
       dataDir: DEFAULT_DATA_DIR,
       initDataMaxAge: DEFAULT_INITDATA_MAX_AGE,
       port: DEFAULT_PORT,
+      gigachat: {
+        token: "",
+        enabled: false,
+        model: DEFAULT_GIGACHAT_MODEL,
+        baseUrl: DEFAULT_GIGACHAT_BASE_URL,
+        timeoutMs: DEFAULT_GIGACHAT_TIMEOUT_MS,
+      },
     });
     expect(DEFAULT_VK_API_VERSION).toBe("5.291");
     expect(DEFAULT_DATA_DIR).toBe("/data");
     expect(DEFAULT_INITDATA_MAX_AGE).toBe(86400);
     expect(DEFAULT_PORT).toBe(3000);
     expect(DEFAULT_VK_USER_AGENT).toContain("Chrome/");
+    expect(DEFAULT_GIGACHAT_MODEL).toBe("GigaChat-2");
+    expect(DEFAULT_GIGACHAT_BASE_URL).toBe("https://api.giga.chat");
+    expect(DEFAULT_GIGACHAT_TIMEOUT_MS).toBe(60000);
   });
 
   it("treats blank optional values as defaults and trims the rest", () => {
@@ -74,6 +88,10 @@ describe("loadConfig", () => {
         DATA_DIR: "   ",
         INITDATA_MAX_AGE: "",
         PORT: " ",
+        GIGACHAT_TOKEN: `  ${GIGA_TOKEN}  `,
+        GIGACHAT_MODEL: "  ",
+        GIGACHAT_BASE_URL: "",
+        GIGACHAT_TIMEOUT_MS: " ",
       }),
     );
 
@@ -87,6 +105,13 @@ describe("loadConfig", () => {
     expect(config.dataDir).toBe(DEFAULT_DATA_DIR);
     expect(config.initDataMaxAge).toBe(DEFAULT_INITDATA_MAX_AGE);
     expect(config.port).toBe(DEFAULT_PORT);
+    expect(config.gigachat).toEqual({
+      token: GIGA_TOKEN,
+      enabled: true,
+      model: DEFAULT_GIGACHAT_MODEL,
+      baseUrl: DEFAULT_GIGACHAT_BASE_URL,
+      timeoutMs: DEFAULT_GIGACHAT_TIMEOUT_MS,
+    });
   });
 
   it("keeps explicit optional values", () => {
@@ -99,6 +124,10 @@ describe("loadConfig", () => {
           INITDATA_MAX_AGE: "0",
           PORT: "8080",
           PUBLIC_BASE_URL: "https://bridge.example:8443",
+          GIGACHAT_TOKEN: GIGA_TOKEN,
+          GIGACHAT_MODEL: "GigaChat-2-Max",
+          GIGACHAT_BASE_URL: "https://gigachat.example",
+          GIGACHAT_TIMEOUT_MS: "15000",
         }),
       ),
     ).toMatchObject({
@@ -109,6 +138,13 @@ describe("loadConfig", () => {
       port: 8080,
       publicBaseUrl: "https://bridge.example:8443",
       domain: "bridge.example",
+      gigachat: {
+        token: GIGA_TOKEN,
+        enabled: true,
+        model: "GigaChat-2-Max",
+        baseUrl: "https://gigachat.example",
+        timeoutMs: 15000,
+      },
     });
   });
 
@@ -186,6 +222,7 @@ describe("loadConfig", () => {
       DOMAIN: "bridge.example",
       INITDATA_MAX_AGE: "not-an-age",
       PORT: "not-a-port",
+      GIGACHAT_TOKEN: GIGA_TOKEN,
     });
     expect(error.variables).toEqual([
       "TG_OWNER_ID",
@@ -195,10 +232,98 @@ describe("loadConfig", () => {
     ]);
     expect(error.message).not.toContain(TOKEN);
     expect(error.message).not.toContain(COOKIES);
+    expect(error.message).not.toContain(GIGA_TOKEN);
     expect(error.message).not.toContain("3.14");
     expect(error.message).not.toContain("http://");
     expect(error.message).not.toContain("not-an-age");
     expect(error.message).not.toContain("not-a-port");
+  });
+
+  it.each([undefined, "", "   ", "\t\n"])(
+    "treats an empty GigaChat token as disabled (%j)",
+    (token) => {
+      const config = loadConfig(validEnv({ GIGACHAT_TOKEN: token }));
+      expect(config.gigachat.enabled).toBe(false);
+      expect(config.gigachat.token).toBe("");
+      expect(config.gigachat.model).toBe("GigaChat-2");
+      expect(config.gigachat.baseUrl).toBe("https://api.giga.chat");
+      expect(config.gigachat.timeoutMs).toBe(60000);
+    },
+  );
+
+  it("stores a set token and keeps it out of ConfigError text", () => {
+    const config = loadConfig(validEnv({ GIGACHAT_TOKEN: GIGA_TOKEN }));
+    expect(config.gigachat.token).toBe(GIGA_TOKEN);
+    expect(config.gigachat.enabled).toBe(true);
+
+    const error = expectError(
+      validEnv({
+        GIGACHAT_TOKEN: GIGA_TOKEN,
+        TG_OWNER_ID: "nope",
+      }),
+    );
+    expect(error.variables).toEqual(["TG_OWNER_ID"]);
+    expect(error.message).toBe("TG_OWNER_ID");
+    expect(error.message).not.toContain(GIGA_TOKEN);
+    expect(String(error)).not.toContain(GIGA_TOKEN);
+  });
+
+  it.each(["1000", "180000", "60000"])("accepts GigaChat timeout %j", (timeout) => {
+    expect(loadConfig(validEnv({ GIGACHAT_TIMEOUT_MS: timeout })).gigachat.timeoutMs).toBe(
+      Number(timeout),
+    );
+  });
+
+  it.each(["999", "180001", "0", "12.5", "abc", "1e3", "01000", "-5", "60000.0"])(
+    "rejects GigaChat timeout %j",
+    (timeout) => {
+      const error = expectError(
+        validEnv({
+          GIGACHAT_TOKEN: GIGA_TOKEN,
+          GIGACHAT_TIMEOUT_MS: timeout,
+        }),
+      );
+      expect(error.variables).toEqual(["GIGACHAT_TIMEOUT_MS"]);
+      expect(error.message).toBe("GIGACHAT_TIMEOUT_MS");
+      expect(error.message).not.toContain(GIGA_TOKEN);
+      expect(error.message).not.toContain(timeout);
+    },
+  );
+
+  it.each([
+    "http://api.giga.chat",
+    "http://api.giga.chat/v1",
+    "https://api.giga.chat/",
+    "https://api.giga.chat/v1",
+    "https://api.giga.chat/v1/chat/completions",
+    "https://api.giga.chat?x=1",
+    "HTTPS://api.giga.chat",
+    "not-a-url",
+  ])("rejects GigaChat base URL %j", (baseUrl) => {
+    const error = expectError(
+      validEnv({
+        GIGACHAT_TOKEN: GIGA_TOKEN,
+        GIGACHAT_BASE_URL: baseUrl,
+      }),
+    );
+    expect(error.variables).toEqual(["GIGACHAT_BASE_URL"]);
+    expect(error.message).toBe("GIGACHAT_BASE_URL");
+    expect(error.message).not.toContain(GIGA_TOKEN);
+    expect(error.message).not.toContain(baseUrl);
+  });
+
+  it("names both bad GigaChat settings and not the token", () => {
+    const error = expectError(
+      validEnv({
+        GIGACHAT_TOKEN: GIGA_TOKEN,
+        GIGACHAT_BASE_URL: "http://api.giga.chat/v1",
+        GIGACHAT_TIMEOUT_MS: "nope",
+      }),
+    );
+    expect(error.variables).toEqual(["GIGACHAT_BASE_URL", "GIGACHAT_TIMEOUT_MS"]);
+    expect(error.message).not.toContain(GIGA_TOKEN);
+    expect(error.message).not.toContain("http://");
+    expect(error.message).not.toContain("nope");
   });
 
   it("does not exit the process", () => {
@@ -237,6 +362,34 @@ describe("readConfig", () => {
       expect(printed).not.toContain(TOKEN);
       expect(printed).not.toContain(COOKIES);
       expect(printed).not.toContain("nope");
+    } finally {
+      write.mockRestore();
+      exit.mockRestore();
+    }
+  });
+
+  it("prints only GIGACHAT_TIMEOUT_MS and not the token", () => {
+    const chunks: string[] = [];
+    const write = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      chunks.push(String(chunk));
+      return true;
+    });
+    const exit = vi.spyOn(process, "exit").mockImplementation((code?: string | number | null): never => {
+      throw new Error(`exit:${String(code)}`);
+    });
+    try {
+      expect(() =>
+        readConfig(
+          validEnv({
+            GIGACHAT_TOKEN: GIGA_TOKEN,
+            GIGACHAT_TIMEOUT_MS: "50",
+          }),
+        ),
+      ).toThrow("exit:1");
+      const printed = chunks.join("");
+      expect(printed).toBe("GIGACHAT_TIMEOUT_MS\n");
+      expect(printed).not.toContain(GIGA_TOKEN);
+      expect(printed).not.toContain("50");
     } finally {
       write.mockRestore();
       exit.mockRestore();

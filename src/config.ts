@@ -4,12 +4,26 @@ export const DEFAULT_VK_API_VERSION = "5.291";
 export const DEFAULT_DATA_DIR = "/data";
 export const DEFAULT_INITDATA_MAX_AGE = 86400;
 export const DEFAULT_PORT = 3000;
+export const DEFAULT_GIGACHAT_MODEL = "GigaChat-2";
+export const DEFAULT_GIGACHAT_BASE_URL = "https://api.giga.chat";
+export const DEFAULT_GIGACHAT_TIMEOUT_MS = 60000;
+
+const MIN_GIGACHAT_TIMEOUT_MS = 1000;
+const MAX_GIGACHAT_TIMEOUT_MS = 180000;
 
 /** Chrome UA used when VK_USER_AGENT is empty. Kept stable so VK sees one client. */
 export const DEFAULT_VK_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 export type Env = Readonly<Record<string, string | undefined>>;
+
+export type GigaChatConfig = {
+  token: string;
+  enabled: boolean;
+  model: string;
+  baseUrl: string;
+  timeoutMs: number;
+};
 
 export type Config = {
   tgBotToken: string;
@@ -22,6 +36,7 @@ export type Config = {
   dataDir: string;
   initDataMaxAge: number;
   port: number;
+  gigachat: GigaChatConfig;
 };
 
 export class ConfigError extends Error {
@@ -57,6 +72,7 @@ export function loadConfig(env: Env): Config {
     problems,
   );
   const port = readOptionalInt(env.PORT, "PORT", DEFAULT_PORT, parsePort, problems);
+  const gigachat = readGigaChat(env, problems);
 
   if (
     problems.length > 0 ||
@@ -66,7 +82,8 @@ export function loadConfig(env: Env): Config {
     publicBase === undefined ||
     domain === undefined ||
     initDataMaxAge === undefined ||
-    port === undefined
+    port === undefined ||
+    gigachat === undefined
   ) {
     throw new ConfigError(problems);
   }
@@ -82,6 +99,7 @@ export function loadConfig(env: Env): Config {
     dataDir,
     initDataMaxAge,
     port,
+    gigachat,
   };
 }
 
@@ -159,6 +177,43 @@ function readDomain(
   return base === undefined ? value : base.hostname;
 }
 
+function readGigaChat(env: Env, problems: string[]): GigaChatConfig | undefined {
+  // Empty token disables summary. The value is opaque and is never copied into errors.
+  const token = optionalString(env.GIGACHAT_TOKEN) ?? "";
+  const model = optionalString(env.GIGACHAT_MODEL) ?? DEFAULT_GIGACHAT_MODEL;
+  const baseUrl = readGigaChatBaseUrl(env.GIGACHAT_BASE_URL, problems);
+  const timeoutMs = readOptionalInt(
+    env.GIGACHAT_TIMEOUT_MS,
+    "GIGACHAT_TIMEOUT_MS",
+    DEFAULT_GIGACHAT_TIMEOUT_MS,
+    parseGigaChatTimeout,
+    problems,
+  );
+  if (baseUrl === undefined || timeoutMs === undefined) {
+    return undefined;
+  }
+  return {
+    token,
+    enabled: token !== "",
+    model,
+    baseUrl,
+    timeoutMs,
+  };
+}
+
+function readGigaChatBaseUrl(raw: string | undefined, problems: string[]): string | undefined {
+  const value = optionalString(raw);
+  if (value === undefined) {
+    return DEFAULT_GIGACHAT_BASE_URL;
+  }
+  const parsed = parsePublicBaseUrl(value);
+  if (parsed === undefined) {
+    problems.push("GIGACHAT_BASE_URL");
+    return undefined;
+  }
+  return parsed.origin;
+}
+
 function readOptionalInt(
   raw: string | undefined,
   name: string,
@@ -205,6 +260,18 @@ function parseNonNegativeInteger(value: string): number | undefined {
 function parsePort(value: string): number | undefined {
   const parsed = parseNonNegativeInteger(value);
   if (parsed === undefined || parsed > 65535) {
+    return undefined;
+  }
+  return parsed;
+}
+
+function parseGigaChatTimeout(value: string): number | undefined {
+  const parsed = parseNonNegativeInteger(value);
+  if (
+    parsed === undefined ||
+    parsed < MIN_GIGACHAT_TIMEOUT_MS ||
+    parsed > MAX_GIGACHAT_TIMEOUT_MS
+  ) {
     return undefined;
   }
   return parsed;
