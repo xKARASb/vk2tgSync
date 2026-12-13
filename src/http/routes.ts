@@ -1,0 +1,360 @@
+/**
+ * Mini App `/api` for the chat list, history, send, and mute/exclude.
+ *
+ * Register through `createServer({ registerApi: createApiRegistration(...) })`,
+ * which mounts these routes after `/healthz` and before static files.
+ * Every `/api` request needs `Authorization: tma <initData>`. `/healthz` stays open.
+ * The first read of an empty peer loads the last 50 messages with
+ * `messages.getHistory` and `INSERT OR IGNORE`. A `before` page does not call VK.
+ * Sending goes through outbound-send. A VK failure is 502 and writes no outbound row.
+ * This module does not read the environment and does not touch the network itself.
+ */
+
+import type Database from "better-sqlite3";
+import type { FastifyInstance } from "fastify";
+
+import {
+  OUTBOUND_TEXT_MAX,
+  OutboundRefuseError,
+  type OutboundRefuseReason,
+  type OutboundSend,
+} from "../bridge/send.js";
+import {
+  insertMessage,
+  listMessages,
+  MESSAGE_PAGE_SIZE,
+  type Message,
+  type NewMessage,
+} from "../db/messages.js";
+import { getPeer, listPeers, setPeerFlags, type Peer, type PeerFlagPatch } from "../db/peers.js";
+import { summarizeAttachments } from "../vk/attachments.js";
+import { VkApiError } from "../vk/errors.js";
+import { parseVkEvent } from "../vk/events.js";
+import { verifyInitData } from "./init-data.js";
+import type { RegisterApi } from "./server.js";
+
+type Sqlite = Database.Database;
+
+/** `messages.getHistory` count when a peer has no stored rows yet. */
+export const HISTORY_BACKFILL_COUNT = 50;
+
+/** `VkMethods` satisfies this. Tests pass a stub and never call the network. */
+export interface MessageHistory {
+  getHistory(input: { peerId: number; count: number }): Promise<{ items: readonly unknown[] }>;
+}
+
+export interface ApiRoutesOptions {
+  db: Sqlite;
+  botToken: string;
+  ownerId: number;
+  /** Passed to initData verification. Defaults to one day. */
+  maxAgeSeconds?: number;
+  /** Unix seconds. Defaults to the current time. Tests pass this in. */
+  nowSeconds?: () => number;
+  outbound: OutboundSend;
+  history: MessageHistory;
+}
+
+/** JSON peer. Flags are booleans. `updatedAt` stays in SQLite. */
+export interface PeerJson {
+  peerId: number;
+  title: string;
+  kind: string;
+  muted: boolean;
+  excluded: boolean;
+  lastText: string | null;
+  lastAt: number | null;
+}
+
+/** JSON message. Telegram ids and the VK random id stay in SQLite. */
+export interface MessageJson {
+  id: number;
+  peerId: number;
+  vkMessageId: number;
+  direction: "in" | "out";
+  senderName: string | null;
+  body: string;
+  extra: string | null;
+  createdAt: number;
+}
+
+const TEXT_UNAUTHORIZED = "Нет доступа";
+const TEXT_BAD_REQUEST = "Некорректный запрос";
+const TEXT_EMPTY = "Пустое сообщение";
+const TEXT_TOO_LONG = "Слишком длинное сообщение";
+const TEXT_EXCLUDED = "Этот чат исключён";
+const TEXT_MISSING = "Чат не найден";
+const TEXT_SEND_FAILED = "Не удалось отправить";
+const TEXT_HISTORY_FAILED = "Не удалось загрузить сообщения";
+
+/**
+ * Registrar for `createServer`. The promise settles after the `/api` plugin is ready.
+ */
+export function createApiRegistration(options: ApiRoutesOptions): RegisterApi {
+  return (app) => registerApiRoutes(app, options);
+}
+
+/** Mount `/api` on an existing Fastify instance. */
+export async function registerApiRoutes(app: FastifyInstance, options: ApiRoutesOptions): Promise<void> {
+  const settings = checkOptions(options);
+  await app.register(
+    async (api) => {
+      api.addHook("onRequest", async (request, reply) => {
+        if (!authorized(request.headers.authorization, settings)) {
+          return reply.code(401).send({ error: TEXT_UNAUTHORIZED });
+        }
+      });
+
+      api.get("/peers", async () => {
+        return { peers: listPeers(settings.db).map(toPeerJson) };
+      });
+
+      api.post<{ Params: { id: string } }>("/peers/:id", async (request, reply) => {
+        const peerId = parsePeerId(request.params.id);
+        const flags = readFlags(request.body);
+        if (peerId === null || flags === null) {
+          return reply.code(400).send({ error: TEXT_BAD_REQUEST });
+        }
+        const peer = setPeerFlags(settings.db, peerId, flags);
+        if (!peer) return reply.code(404).send({ error: TEXT_MISSING });
+        return toPeerJson(peer);
+      });
+
+      api.get<{ Params: { id: string } }>("/peers/:id/messages", async (request, reply) => {
+        const peerId = parsePeerId(request.params.id);
+        const before = parseBefore(request.query);
+        if (peerId === null || !before.ok) {
+          return reply.code(400).send({ error: TEXT_BAD_REQUEST });
+        }
+        if (!getPeer(settings.db, peerId)) {
+          return reply.code(404).send({ error: TEXT_MISSING });
+        }
+        if (before.value === undefined && !hasMessages(settings.db, peerId)) {
+          try {
+            await backfillHistory(settings, peerId);
+          } catch (error) {
+            return reply.code(502).send(vkFailure(error, TEXT_HISTORY_FAILED));
+          }
+        }
+        const page = listMessages(
+          settings.db,
+          peerId,
+          before.value === undefined
+            ? { limit: MESSAGE_PAGE_SIZE }
+            : { before: before.value, limit: MESSAGE_PAGE_SIZE },
+        );
+        return { messages: page.map(toMessageJson) };
+      });
+
+      api.post<{ Params: { id: string } }>("/peers/:id/messages", async (request, reply) => {
+        const peerId = parsePeerId(request.params.id);
+        const text = readText(request.body);
+        if (peerId === null || text === null) {
+          return reply.code(400).send({ error: TEXT_BAD_REQUEST });
+        }
+        if (text.length === 0) return reply.code(400).send({ error: TEXT_EMPTY });
+        if (text.length > OUTBOUND_TEXT_MAX) {
+          return reply.code(400).send({ error: TEXT_TOO_LONG });
+        }
+        try {
+          const message = await settings.outbound.send({ peerId, text });
+          return toMessageJson(message);
+        } catch (error) {
+          if (error instanceof OutboundRefuseError) {
+            return reply.code(refuseStatus(error.reason)).send({ error: refuseText(error.reason) });
+          }
+          return reply.code(502).send(vkFailure(error, TEXT_SEND_FAILED));
+        }
+      });
+    },
+    { prefix: "/api" },
+  );
+}
+
+function checkOptions(options: ApiRoutesOptions): ApiRoutesOptions {
+  if (typeof options.botToken !== "string" || options.botToken.length === 0) {
+    throw new TypeError("botToken must be a non-empty string");
+  }
+  if (!Number.isSafeInteger(options.ownerId)) {
+    throw new TypeError("ownerId must be a safe integer");
+  }
+  if (options.maxAgeSeconds !== undefined) {
+    if (!Number.isSafeInteger(options.maxAgeSeconds) || options.maxAgeSeconds < 0) {
+      throw new TypeError("maxAgeSeconds must be a non-negative integer");
+    }
+  }
+  if (options.nowSeconds !== undefined && typeof options.nowSeconds !== "function") {
+    throw new TypeError("nowSeconds must be a function");
+  }
+  return options;
+}
+
+function authorized(header: string | string[] | undefined, options: ApiRoutesOptions): boolean {
+  const initData = readTmaHeader(header);
+  if (initData === null) return false;
+  const verdict = verifyInitData(initData, {
+    botToken: options.botToken,
+    ownerId: options.ownerId,
+    ...(options.maxAgeSeconds === undefined ? {} : { maxAgeSeconds: options.maxAgeSeconds }),
+    ...(options.nowSeconds === undefined ? {} : { nowSeconds: options.nowSeconds() }),
+  });
+  return verdict.ok;
+}
+
+/** `Authorization: tma <initData>`. The scheme is case-insensitive. The payload is not trimmed. */
+function readTmaHeader(header: string | string[] | undefined): string | null {
+  if (typeof header !== "string") return null;
+  const match = /^tma ([\s\S]+)$/i.exec(header);
+  if (!match) return null;
+  return match[1] ?? null;
+}
+
+async function backfillHistory(options: ApiRoutesOptions, peerId: number): Promise<void> {
+  const page = await options.history.getHistory({ peerId, count: HISTORY_BACKFILL_COUNT });
+  if (!page || !Array.isArray(page.items)) {
+    throw new TypeError("messages.getHistory items are missing");
+  }
+  const rows = historyRows(peerId, page.items);
+  const insert = options.db.transaction((batch: readonly NewMessage[]) => {
+    for (const row of batch) insertMessage(options.db, row);
+  });
+  insert(rows);
+}
+
+function historyRows(peerId: number, items: readonly unknown[]): NewMessage[] {
+  const rows: NewMessage[] = [];
+  for (const item of items) {
+    const event = parseVkEvent(item);
+    if (!event || event.deleted || event.service || event.peerId !== peerId) continue;
+    rows.push({
+      peerId,
+      vkMessageId: event.vkMessageId,
+      direction: event.outgoing ? "out" : "in",
+      senderVkId: event.senderVkId ?? null,
+      body: event.text,
+      extra: extraHtml(event.attachments, peerId),
+      createdAt: event.sentAt,
+      randomId: event.randomId ?? null,
+    });
+  }
+  return rows;
+}
+
+function extraHtml(attachments: unknown, peerId: number): string | null {
+  const fragments = summarizeAttachments(attachments, peerId).fragments.filter((line) => line.length > 0);
+  if (fragments.length === 0) return null;
+  return fragments.join("\n");
+}
+
+function hasMessages(db: Sqlite, peerId: number): boolean {
+  return listMessages(db, peerId, { limit: 1 }).length > 0;
+}
+
+function toPeerJson(peer: Peer): PeerJson {
+  return {
+    peerId: peer.peerId,
+    title: peer.title,
+    kind: peer.kind,
+    muted: peer.muted,
+    excluded: peer.excluded,
+    lastText: peer.lastText,
+    lastAt: peer.lastAt,
+  };
+}
+
+function toMessageJson(message: Message): MessageJson {
+  return {
+    id: message.id,
+    peerId: message.peerId,
+    vkMessageId: message.vkMessageId,
+    direction: message.direction,
+    senderName: message.senderName,
+    body: message.body,
+    extra: message.extra,
+    createdAt: message.createdAt,
+  };
+}
+
+function parsePeerId(value: string): number | null {
+  if (value === "-0" || !/^-?(?:0|[1-9]\d*)$/.test(value)) return null;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) return null;
+  return parsed;
+}
+
+function parseBefore(query: unknown): { ok: true; value?: number } | { ok: false } {
+  if (!isRecord(query) || !Object.hasOwn(query, "before")) return { ok: true };
+  const value = query.before;
+  if (typeof value !== "string" || !/^[1-9]\d*$/.test(value)) return { ok: false };
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) return { ok: false };
+  return { ok: true, value: parsed };
+}
+
+function readFlags(body: unknown): PeerFlagPatch | null {
+  if (!isRecord(body)) return null;
+  const muted = optionalBoolean(body.muted);
+  const excluded = optionalBoolean(body.excluded);
+  if (muted === "invalid" || excluded === "invalid") return null;
+  const flags: PeerFlagPatch = {};
+  if (typeof muted === "boolean") flags.muted = muted;
+  if (typeof excluded === "boolean") flags.excluded = excluded;
+  return flags;
+}
+
+function readText(body: unknown): string | null {
+  if (!isRecord(body) || typeof body.text !== "string") return null;
+  return body.text.trim();
+}
+
+function optionalBoolean(value: unknown): boolean | undefined | "invalid" {
+  if (value === undefined) return undefined;
+  if (typeof value === "boolean") return value;
+  return "invalid";
+}
+
+function refuseStatus(reason: OutboundRefuseReason): number {
+  switch (reason) {
+    case "empty":
+    case "too-long":
+      return 400;
+    case "excluded":
+      return 403;
+    case "missing":
+      return 404;
+  }
+}
+
+function refuseText(reason: OutboundRefuseReason): string {
+  switch (reason) {
+    case "empty":
+      return TEXT_EMPTY;
+    case "too-long":
+      return TEXT_TOO_LONG;
+    case "excluded":
+      return TEXT_EXCLUDED;
+    case "missing":
+      return TEXT_MISSING;
+  }
+}
+
+function vkFailure(error: unknown, fallback: string): { error_code?: number; error_text: string } {
+  if (error instanceof VkApiError) {
+    return { error_code: error.code, error_text: vkErrorText(error) };
+  }
+  return { error_text: fallback };
+}
+
+function vkErrorText(error: VkApiError): string {
+  const prefixed = `VK API ${error.code}: `;
+  if (error.message.startsWith(prefixed)) {
+    const text = error.message.slice(prefixed.length).trim();
+    if (text.length > 0) return text;
+  }
+  const fallback = error.message.trim();
+  return fallback.length > 0 ? fallback : "Ошибка ВК";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
