@@ -87,6 +87,7 @@ interface MessageRow {
   sender_name: string | null;
   body: string;
   extra: string | null;
+  media: string | null;
   created_at: number;
   tg_chat_id: number | null;
   tg_message_id: number | null;
@@ -100,7 +101,7 @@ interface PeerReadRow {
 }
 
 const SELECT_MESSAGE =
-  "SELECT id, peer_id, vk_message_id, direction, sender_vk_id, sender_name, body, extra, created_at, tg_chat_id, tg_message_id, random_id FROM messages";
+  "SELECT id, peer_id, vk_message_id, direction, sender_vk_id, sender_name, body, extra, media, created_at, tg_chat_id, tg_message_id, random_id FROM messages";
 
 const NEWEST_FIRST = "ORDER BY created_at DESC, id DESC";
 
@@ -376,6 +377,7 @@ function mapMessage(row: MessageRow): Message {
     senderName: row.sender_name,
     body: row.body,
     extra: row.extra,
+    media: row.media,
     createdAt: row.created_at,
     tgChatId: row.tg_chat_id,
     tgMessageId: row.tg_message_id,

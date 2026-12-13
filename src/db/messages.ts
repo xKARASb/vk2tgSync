@@ -5,6 +5,11 @@ import { recordPeerActivity } from "./peers.js";
  * Message history. INSERT OR IGNORE on (peer_id, vk_message_id) makes a
  * long-poll echo and a history backfill idempotent: the second write does
  * not change the row and does not move the peer preview.
+ *
+ * `media` is JSON text. It is stored and read exactly as given. This module
+ * does not write `media_files`. The columns `tg_chat_id` and `tg_message_id`
+ * stay the primary Telegram pair. Further ids for the same row go in
+ * `message_tg`, which reply lookup checks before those columns.
  */
 
 type Sqlite = Database.Database;
@@ -23,6 +28,8 @@ export interface Message {
   senderName: string | null;
   body: string;
   extra: string | null;
+  /** JSON text from `messages.media`, or null when the row has none. */
+  media: string | null;
   createdAt: number;
   tgChatId: number | null;
   tgMessageId: number | null;
@@ -37,6 +44,8 @@ export interface NewMessage {
   senderName?: string | null;
   body: string;
   extra?: string | null;
+  /** JSON text stored as given. Omit it to leave the column null. */
+  media?: string | null;
   createdAt: number;
   tgChatId?: number | null;
   tgMessageId?: number | null;
@@ -68,6 +77,7 @@ interface MessageRow {
   sender_name: string | null;
   body: string;
   extra: string | null;
+  media: string | null;
   created_at: number;
   tg_chat_id: number | null;
   tg_message_id: number | null;
@@ -75,7 +85,7 @@ interface MessageRow {
 }
 
 const SELECT_MESSAGE =
-  "SELECT id, peer_id, vk_message_id, direction, sender_vk_id, sender_name, body, extra, created_at, tg_chat_id, tg_message_id, random_id FROM messages";
+  "SELECT id, peer_id, vk_message_id, direction, sender_vk_id, sender_name, body, extra, media, created_at, tg_chat_id, tg_message_id, random_id FROM messages";
 
 const PAGE_SQL = `${SELECT_MESSAGE}
   WHERE peer_id = ?
@@ -92,6 +102,7 @@ const PAGE_SQL = `${SELECT_MESSAGE}
  * A new row moves last_text and last_at forward when created_at is newer.
  * The peer must already exist.
  * `now` is the peer updated_at used when the preview moves.
+ * `media` is written on the first insert and left untouched when the vk id repeats.
  */
 export function insertMessage(
   db: Sqlite,
@@ -106,8 +117,8 @@ export function insertMessage(
       .prepare(
         `INSERT OR IGNORE INTO messages (
            peer_id, vk_message_id, direction, sender_vk_id, sender_name,
-           body, extra, created_at, tg_chat_id, tg_message_id, random_id
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           body, extra, media, created_at, tg_chat_id, tg_message_id, random_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.peerId,
@@ -117,6 +128,7 @@ export function insertMessage(
         row.senderName ?? null,
         row.body,
         row.extra ?? null,
+        row.media ?? null,
         row.createdAt,
         row.tgChatId ?? null,
         row.tgMessageId ?? null,
@@ -138,7 +150,11 @@ export function insertMessage(
   return run(message);
 }
 
-/** The reply map: peer and vk id for a Telegram message the bridge posted. */
+/**
+ * The reply map: peer and vk id for a Telegram message the bridge posted.
+ * `message_tg` wins when the pair is there. Otherwise the columns on the
+ * message row still match rows written before that table was filled.
+ */
 export function findMessageByTelegram(
   db: Sqlite,
   tgChatId: number,
@@ -146,6 +162,15 @@ export function findMessageByTelegram(
 ): Message | null {
   assertSafeInteger(tgChatId, "tgChatId");
   assertSafeInteger(tgMessageId, "tgMessageId");
+  const linked = db
+    .prepare<[number, number], MessageRow>(
+      `${SELECT_MESSAGE} WHERE id = (
+         SELECT message_id FROM message_tg
+         WHERE tg_chat_id = ? AND tg_message_id = ?
+       )`,
+    )
+    .get(tgChatId, tgMessageId);
+  if (linked) return mapMessage(linked);
   const row = db
     .prepare<[number, number], MessageRow>(
       `${SELECT_MESSAGE} WHERE tg_chat_id = ? AND tg_message_id = ?`,
@@ -192,7 +217,10 @@ export function listMessages(
 
 /**
  * Write the Telegram ids after a push or an owner reply.
- * Returns null when the row does not exist.
+ * The columns stay the primary pair. The same pair is inserted into
+ * `message_tg`. A later call with a new pair updates the columns and adds
+ * that pair; earlier `message_tg` rows stay. Returns null when the row
+ * does not exist.
  */
 export function setMessageTelegramIds(
   db: Sqlite,
@@ -203,13 +231,75 @@ export function setMessageTelegramIds(
   assertSafeInteger(id, "id");
   assertSafeInteger(tgChatId, "tgChatId");
   assertSafeInteger(tgMessageId, "tgMessageId");
-  const result = db
-    .prepare("UPDATE messages SET tg_chat_id = ?, tg_message_id = ? WHERE id = ?")
-    .run(tgChatId, tgMessageId, id);
-  if (result.changes === 0) return null;
+  const run = db.transaction((): Message | null => {
+    if (!getMessage(db, id)) return null;
+    db.prepare("UPDATE messages SET tg_chat_id = ?, tg_message_id = ? WHERE id = ?").run(
+      tgChatId,
+      tgMessageId,
+      id,
+    );
+    insertMessageTg(db, id, tgChatId, tgMessageId);
+    const message = getMessage(db, id);
+    if (!message) throw new Error(`message ${id} is missing`);
+    return message;
+  });
+  return run();
+}
+
+/**
+ * Record another Telegram message id for this row in `message_tg`.
+ * The primary pair on the message columns is left as it is.
+ * Returns null when the row does not exist. The same pair on this row
+ * is kept once. A pair already stored for another row raises the
+ * primary-key constraint.
+ */
+export function addMessageTelegramId(
+  db: Sqlite,
+  id: number,
+  tgChatId: number,
+  tgMessageId: number,
+): Message | null {
+  assertSafeInteger(id, "id");
+  assertSafeInteger(tgChatId, "tgChatId");
+  assertSafeInteger(tgMessageId, "tgMessageId");
+  const run = db.transaction((): Message | null => {
+    const existing = getMessage(db, id);
+    if (!existing) return null;
+    insertMessageTg(db, id, tgChatId, tgMessageId);
+    return existing;
+  });
+  return run();
+}
+
+/**
+ * Replace the media JSON of one message. The string is stored as given.
+ * Returns null when the row does not exist.
+ */
+export function updateMessageMedia(db: Sqlite, id: number, media: string): Message | null {
+  assertSafeInteger(id, "id");
+  if (typeof media !== "string") throw new TypeError("media must be a string");
+  const existing = getMessage(db, id);
+  if (!existing) return null;
+  db.prepare("UPDATE messages SET media = ? WHERE id = ?").run(media, id);
   const message = getMessage(db, id);
   if (!message) throw new Error(`message ${id} is missing`);
   return message;
+}
+
+/**
+ * Link a Telegram pair to a message. The same pair on the same row is a no-op.
+ * A pair already stored for a different row fails the primary key.
+ */
+function insertMessageTg(db: Sqlite, messageId: number, tgChatId: number, tgMessageId: number): void {
+  const existing = db
+    .prepare<[number, number], { message_id: number }>(
+      "SELECT message_id FROM message_tg WHERE tg_chat_id = ? AND tg_message_id = ?",
+    )
+    .get(tgChatId, tgMessageId);
+  if (existing?.message_id === messageId) return;
+  db.prepare(
+    "INSERT INTO message_tg (tg_chat_id, tg_message_id, message_id) VALUES (?, ?, ?)",
+  ).run(tgChatId, tgMessageId, messageId);
 }
 
 function findByVk(db: Sqlite, peerId: number, vkMessageId: number): Message | null {
@@ -242,6 +332,7 @@ function normalizeNewMessage(input: NewMessage): NewMessage {
     senderName: nullableString(input.senderName, "senderName"),
     body: input.body,
     extra: nullableString(input.extra, "extra"),
+    media: nullableString(input.media, "media"),
     createdAt: input.createdAt,
     tgChatId: nullableInt(input.tgChatId, "tgChatId"),
     tgMessageId: nullableInt(input.tgMessageId, "tgMessageId"),
@@ -271,6 +362,7 @@ function mapMessage(row: MessageRow): Message {
     senderName: row.sender_name,
     body: row.body,
     extra: row.extra,
+    media: row.media,
     createdAt: row.created_at,
     tgChatId: row.tg_chat_id,
     tgMessageId: row.tg_message_id,
