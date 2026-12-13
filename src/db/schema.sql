@@ -36,3 +36,19 @@ CREATE TABLE IF NOT EXISTS kv (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS peer_reads (
+  peer_id    INTEGER PRIMARY KEY REFERENCES peers(peer_id),
+  message_id INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS summaries (
+  peer_id          INTEGER NOT NULL REFERENCES peers(peer_id),
+  model            TEXT    NOT NULL,
+  start_message_id INTEGER NOT NULL,
+  end_message_id   INTEGER NOT NULL,
+  body             TEXT    NOT NULL,
+  created_at       INTEGER NOT NULL,
+  PRIMARY KEY (peer_id, model, start_message_id, end_message_id)
+);

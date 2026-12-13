@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import {
   BRIDGE_DB_FILENAME,
@@ -8,6 +9,47 @@ import {
   openDatabase,
   schemaSql,
 } from "./open.js";
+
+/** Tables already present on a bridge database from before summaries. */
+const previousSchemaSql = `CREATE TABLE IF NOT EXISTS peers (
+  peer_id    INTEGER PRIMARY KEY,
+  title      TEXT    NOT NULL DEFAULT '',
+  kind       TEXT    NOT NULL DEFAULT 'user',
+  muted      INTEGER NOT NULL DEFAULT 0,
+  excluded   INTEGER NOT NULL DEFAULT 0,
+  last_text  TEXT,
+  last_at    INTEGER,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id            INTEGER PRIMARY KEY,
+  peer_id       INTEGER NOT NULL REFERENCES peers(peer_id),
+  vk_message_id INTEGER NOT NULL,
+  direction     TEXT    NOT NULL,
+  sender_vk_id  INTEGER,
+  sender_name   TEXT,
+  body          TEXT    NOT NULL,
+  extra         TEXT,
+  created_at    INTEGER NOT NULL,
+  tg_chat_id    INTEGER,
+  tg_message_id INTEGER,
+  random_id     INTEGER,
+  UNIQUE (peer_id, vk_message_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS messages_tg
+  ON messages (tg_chat_id, tg_message_id)
+  WHERE tg_message_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS messages_peer_time
+  ON messages (peer_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS kv (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+`;
 
 type Bridge = ReturnType<typeof openDatabase>;
 
@@ -94,6 +136,19 @@ describe("openDatabase", () => {
         "random_id",
       ]);
       expect(columnNames(db, "kv")).toEqual(["key", "value"]);
+      expect(columnNames(db, "peer_reads")).toEqual([
+        "peer_id",
+        "message_id",
+        "updated_at",
+      ]);
+      expect(columnNames(db, "summaries")).toEqual([
+        "peer_id",
+        "model",
+        "start_message_id",
+        "end_message_id",
+        "body",
+        "created_at",
+      ]);
       const indexes = db
         .prepare<[], { name: string; sql: string }>(
           "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name",
@@ -244,6 +299,194 @@ describe("openDatabase", () => {
         ).toEqual({ peer_id: 3 });
       } finally {
         again.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("applies the schema again on one connection without dropping rows", () => {
+    const db = new Database(":memory:");
+    try {
+      db.pragma("foreign_keys = ON");
+      db.exec(previousSchemaSql);
+      db.prepare("INSERT INTO peers (peer_id, updated_at) VALUES (?, ?)").run(
+        1,
+        1,
+      );
+      db.prepare(
+        `INSERT INTO messages (
+          peer_id, vk_message_id, direction, body, created_at
+        ) VALUES (?, ?, 'in', 'text', 1)`,
+      ).run(1, 10);
+      db.prepare("INSERT INTO kv (key, value) VALUES ('lp_ts', '99')").run();
+      const coreBefore = db
+        .prepare<[], { name: string; sql: string }>(
+          `SELECT name, sql FROM sqlite_master
+           WHERE type = 'table' AND name IN ('peers', 'messages', 'kv')
+           ORDER BY name`,
+        )
+        .all();
+      db.exec(schemaSql);
+      db.exec(schemaSql);
+      expect(columnNames(db, "peers")).toEqual([
+        "peer_id",
+        "title",
+        "kind",
+        "muted",
+        "excluded",
+        "last_text",
+        "last_at",
+        "updated_at",
+      ]);
+      expect(columnNames(db, "messages")).toEqual([
+        "id",
+        "peer_id",
+        "vk_message_id",
+        "direction",
+        "sender_vk_id",
+        "sender_name",
+        "body",
+        "extra",
+        "created_at",
+        "tg_chat_id",
+        "tg_message_id",
+        "random_id",
+      ]);
+      expect(columnNames(db, "kv")).toEqual(["key", "value"]);
+      expect(
+        db
+          .prepare<[], { name: string; sql: string }>(
+            `SELECT name, sql FROM sqlite_master
+             WHERE type = 'table' AND name IN ('peers', 'messages', 'kv')
+             ORDER BY name`,
+          )
+          .all(),
+      ).toEqual(coreBefore);
+      expect(
+        db.prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM peers").get(),
+      ).toEqual({ n: 1 });
+      expect(
+        db
+          .prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM messages")
+          .get(),
+      ).toEqual({ n: 1 });
+      expect(
+        db
+          .prepare<[], { value: string }>(
+            "SELECT value FROM kv WHERE key = 'lp_ts'",
+          )
+          .get(),
+      ).toEqual({ value: "99" });
+      expect(columnNames(db, "peer_reads")).toEqual([
+        "peer_id",
+        "message_id",
+        "updated_at",
+      ]);
+      expect(columnNames(db, "summaries")).toEqual([
+        "peer_id",
+        "model",
+        "start_message_id",
+        "end_message_id",
+        "body",
+        "created_at",
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("opens a previous-schema file and creates peer_reads and summaries", () => {
+    const root = mkdtempSync(join(tmpdir(), "vk2tg-schema-"));
+    const filename = join(root, "bridge.sqlite");
+    try {
+      const legacy = new Database(filename);
+      try {
+        legacy.exec(previousSchemaSql);
+        legacy
+          .prepare("INSERT INTO peers (peer_id, updated_at) VALUES (?, ?)")
+          .run(4, 1);
+        legacy
+          .prepare(
+            `INSERT INTO messages (
+              peer_id, vk_message_id, direction, body, created_at
+            ) VALUES (?, ?, 'in', 'kept', 2)`,
+          )
+          .run(4, 8);
+        legacy
+          .prepare("INSERT INTO kv (key, value) VALUES ('lp_ts', ?)")
+          .run("11");
+      } finally {
+        legacy.close();
+      }
+
+      const db = openDatabase(filename);
+      try {
+        expect(columnNames(db, "peers")).toEqual([
+          "peer_id",
+          "title",
+          "kind",
+          "muted",
+          "excluded",
+          "last_text",
+          "last_at",
+          "updated_at",
+        ]);
+        expect(columnNames(db, "messages")).toEqual([
+          "id",
+          "peer_id",
+          "vk_message_id",
+          "direction",
+          "sender_vk_id",
+          "sender_name",
+          "body",
+          "extra",
+          "created_at",
+          "tg_chat_id",
+          "tg_message_id",
+          "random_id",
+        ]);
+        expect(columnNames(db, "kv")).toEqual(["key", "value"]);
+        expect(
+          db
+            .prepare<[], { peer_id: number }>("SELECT peer_id FROM peers")
+            .get(),
+        ).toEqual({ peer_id: 4 });
+        expect(
+          db.prepare<[], { body: string }>("SELECT body FROM messages").get(),
+        ).toEqual({ body: "kept" });
+        expect(
+          db
+            .prepare<[], { value: string }>(
+              "SELECT value FROM kv WHERE key = 'lp_ts'",
+            )
+            .get(),
+        ).toEqual({ value: "11" });
+        expect(columnNames(db, "peer_reads")).toEqual([
+          "peer_id",
+          "message_id",
+          "updated_at",
+        ]);
+        expect(columnNames(db, "summaries")).toEqual([
+          "peer_id",
+          "model",
+          "start_message_id",
+          "end_message_id",
+          "body",
+          "created_at",
+        ]);
+        expect(
+          db
+            .prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM peer_reads")
+            .get(),
+        ).toEqual({ n: 0 });
+        expect(
+          db
+            .prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM summaries")
+            .get(),
+        ).toEqual({ n: 0 });
+      } finally {
+        db.close();
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
