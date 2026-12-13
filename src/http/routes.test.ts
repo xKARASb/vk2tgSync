@@ -8,12 +8,16 @@ import { OUTBOUND_TEXT_MAX, createOutboundSend, type OutboundSend } from "../bri
 import { listMessages } from "../db/messages.js";
 import { openDatabase } from "../db/open.js";
 import { getPeer, listPeers, setPeerFlags, upsertPeer } from "../db/peers.js";
+import { InvalidSummaryLimitError } from "../db/summaries.js";
+import { LlmProviderError, type LlmErrorKind } from "../llm/provider.js";
+import { summaryFailureText, type SummaryResult } from "../llm/summarize.js";
 import { VkApiError, classifyApiError } from "../vk/errors.js";
 import type { SendMessageInput } from "../vk/methods.js";
 import { createServer } from "./server.js";
 import {
   HISTORY_BACKFILL_COUNT,
   createApiRegistration,
+  type ApiSummarize,
   type MessageHistory,
 } from "./routes.js";
 
@@ -87,6 +91,8 @@ async function harness(options?: {
   ownerId?: number;
   history?: HistorySource;
   send?: (input: SendMessageInput) => Promise<number>;
+  summarize?: ApiSummarize;
+  model?: string;
 }): Promise<Harness> {
   const db = openDatabase(":memory:");
   dbs.push(db);
@@ -122,6 +128,8 @@ async function harness(options?: {
       nowSeconds: () => NOW,
       outbound,
       history: source,
+      ...(options?.summarize === undefined ? {} : { summarize: options.summarize }),
+      ...(options?.model === undefined ? {} : { model: options.model }),
     }),
   });
   apps.push(app);
@@ -695,6 +703,329 @@ describe("POST /api/peers/:id/messages", () => {
     expect(response.json()).toEqual({ error_text: "Не удалось отправить" });
     expect(response.body).not.toContain("secret");
     expect(listMessages(rig.db, 7)).toHaveLength(0);
+  });
+});
+
+const SUMMARY_MODEL = "test-model";
+
+function summaryResult(overrides: Partial<SummaryResult> = {}): SummaryResult {
+  return {
+    text: "Темы\nдом\n\nЧто просят у вас\nнет\n\nСроки\nнет",
+    startMessageId: 10,
+    endMessageId: 40,
+    cached: false,
+    truncated: false,
+    ...overrides,
+  };
+}
+
+function summaryHeaders(authorization = authHeader().authorization): { authorization: string; "content-type": string } {
+  return { authorization, "content-type": "application/json" };
+}
+
+function tableCount(db: Bridge, table: "summaries" | "peer_reads"): number {
+  const row = db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number };
+  return row.n;
+}
+
+describe("POST /api/peers/:id/summary", () => {
+  it("returns the fake summary for a valid owner signature", async () => {
+    const previousModel = process.env.GIGACHAT_MODEL;
+    const previousToken = process.env.GIGACHAT_TOKEN;
+    process.env.GIGACHAT_MODEL = "from-env";
+    process.env.GIGACHAT_TOKEN = "secret-token";
+    const seen: SummaryResult[] = [];
+    const summarize = vi.fn<ApiSummarize>(async () => {
+      const result = summaryResult({ text: `Темы\n${seen.length}` });
+      seen.push(result);
+      return { ...result, note: "not-in-the-body" } as SummaryResult;
+    });
+    try {
+      const { app, db } = await harness({ summarize, model: SUMMARY_MODEL });
+      upsertPeer(db, { peerId: 7, title: "Аня", now: 1 });
+      setPeerFlags(db, 7, { muted: true }, 2);
+
+      const unread = await app.inject({
+        method: "POST",
+        url: "/api/peers/7/summary",
+        headers: summaryHeaders(),
+        payload: { mode: "unread" },
+      });
+      expect(unread.statusCode).toBe(200);
+      expect(unread.json()).toEqual(summaryResult({ text: "Темы\n0" }));
+      expect(unread.body).not.toContain("not-in-the-body");
+      expect(unread.body).not.toContain("secret-token");
+      expect(unread.body).not.toContain("from-env");
+
+      const last = await app.inject({
+        method: "POST",
+        url: "/api/peers/7/summary",
+        headers: summaryHeaders(),
+        payload: { mode: "last", limit: 50 },
+      });
+      expect(last.statusCode).toBe(200);
+      expect(last.json()).toEqual(summaryResult({ text: "Темы\n1" }));
+
+      const edge = await app.inject({
+        method: "POST",
+        url: "/api/peers/7/summary",
+        headers: summaryHeaders(),
+        payload: { mode: "last", limit: 1 },
+      });
+      expect(edge.statusCode).toBe(200);
+
+      const cap = await app.inject({
+        method: "POST",
+        url: "/api/peers/7/summary",
+        headers: summaryHeaders(),
+        payload: { mode: "last", limit: 500 },
+      });
+      expect(cap.statusCode).toBe(200);
+
+      const hours = await app.inject({
+        method: "POST",
+        url: "/api/peers/7/summary",
+        headers: summaryHeaders(),
+        payload: { mode: "hours", hours: 24 },
+      });
+      expect(hours.statusCode).toBe(200);
+      expect(hours.json()).toEqual(summaryResult({ text: "Темы\n4" }));
+
+      expect(summarize.mock.calls.map((call) => call[0])).toEqual([
+        { peerId: 7, model: SUMMARY_MODEL, now: NOW, window: { mode: "unread" } },
+        { peerId: 7, model: SUMMARY_MODEL, now: NOW, window: { mode: "last", limit: 50 } },
+        { peerId: 7, model: SUMMARY_MODEL, now: NOW, window: { mode: "last", limit: 1 } },
+        { peerId: 7, model: SUMMARY_MODEL, now: NOW, window: { mode: "last", limit: 500 } },
+        { peerId: 7, model: SUMMARY_MODEL, now: NOW, window: { mode: "hours", hours: 24 } },
+      ]);
+      expect(tableCount(db, "summaries")).toBe(0);
+      expect(tableCount(db, "peer_reads")).toBe(0);
+      expect(getPeer(db, 7)).toMatchObject({ muted: true, excluded: false });
+    } finally {
+      if (previousModel === undefined) delete process.env.GIGACHAT_MODEL;
+      else process.env.GIGACHAT_MODEL = previousModel;
+      if (previousToken === undefined) delete process.env.GIGACHAT_TOKEN;
+      else process.env.GIGACHAT_TOKEN = previousToken;
+    }
+  });
+
+  it("returns 401 for a bad signature and does not call summarize", async () => {
+    const summarize = vi.fn<ApiSummarize>(async () => summaryResult());
+    const { app } = await harness({ summarize, model: SUMMARY_MODEL });
+    const broken = ownerInitData().replace(/hash=([0-9a-f])/, (_match, digit: string) => {
+      return `hash=${digit === "0" ? "1" : "0"}`;
+    });
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/peers/7/summary",
+      headers: summaryHeaders(`tma ${broken}`),
+      payload: { mode: "unread" },
+    });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: "Нет доступа" });
+    expect(summarize).not.toHaveBeenCalled();
+  });
+
+  it("returns 503 when summarize or the model string is omitted", async () => {
+    const { app, db } = await harness();
+    upsertPeer(db, { peerId: 7, title: "Аня", now: 1 });
+
+    const anonymous = await app.inject({
+      method: "POST",
+      url: "/api/peers/7/summary",
+      headers: { "content-type": "application/json" },
+      payload: { mode: "unread" },
+    });
+    expect(anonymous.statusCode).toBe(401);
+
+    const off = await app.inject({
+      method: "POST",
+      url: "/api/peers/7/summary",
+      headers: summaryHeaders(),
+      payload: { mode: "unread" },
+    });
+    expect(off.statusCode).toBe(503);
+    expect(off.json()).toEqual({ error: "Сводка выключена." });
+
+    const listed = await app.inject({ method: "GET", url: "/api/peers", headers: authHeader() });
+    expect(listed.statusCode).toBe(200);
+    expect(listed.json()).toEqual({
+      peers: [
+        {
+          peerId: 7,
+          title: "Аня",
+          kind: "user",
+          muted: false,
+          excluded: false,
+          lastText: null,
+          lastAt: null,
+        },
+      ],
+    });
+
+    const summarize = vi.fn<ApiSummarize>(async () => summaryResult());
+    const noModel = await harness({ summarize });
+    upsertPeer(noModel.db, { peerId: 7, title: "Аня", now: 1 });
+    const missingModel = await noModel.app.inject({
+      method: "POST",
+      url: "/api/peers/7/summary",
+      headers: summaryHeaders(),
+      payload: { mode: "unread" },
+    });
+    expect(missingModel.statusCode).toBe(503);
+    expect(missingModel.json()).toEqual({ error: "Сводка выключена." });
+    expect(summarize).not.toHaveBeenCalled();
+
+    const emptyModel = vi.fn<ApiSummarize>(async () => summaryResult());
+    const blank = await harness({ summarize: emptyModel, model: "" });
+    upsertPeer(blank.db, { peerId: 7, title: "Аня", now: 1 });
+    const blankResponse = await blank.app.inject({
+      method: "POST",
+      url: "/api/peers/7/summary",
+      headers: summaryHeaders(),
+      payload: { mode: "last", limit: 50 },
+    });
+    expect(blankResponse.statusCode).toBe(503);
+    expect(blankResponse.json()).toEqual({ error: "Сводка выключена." });
+    expect(emptyModel).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 for an unknown peer and an excluded peer, with the same body", async () => {
+    const summarize = vi.fn<ApiSummarize>(async () => summaryResult());
+    const { app, db } = await harness({ summarize, model: SUMMARY_MODEL });
+    upsertPeer(db, { peerId: 7, title: "Аня", now: 1 });
+    setPeerFlags(db, 7, { excluded: true }, 2);
+
+    const missing = await app.inject({
+      method: "POST",
+      url: "/api/peers/8/summary",
+      headers: summaryHeaders(),
+      payload: { mode: "unread" },
+    });
+    const excluded = await app.inject({
+      method: "POST",
+      url: "/api/peers/7/summary",
+      headers: summaryHeaders(),
+      payload: { mode: "last", limit: 50 },
+    });
+    expect(missing.statusCode).toBe(404);
+    expect(excluded.statusCode).toBe(404);
+    expect(missing.json()).toEqual({ error: "Чат не найден" });
+    expect(excluded.json()).toEqual(missing.json());
+    expect(summarize).not.toHaveBeenCalled();
+    expect(getPeer(db, 7)).toMatchObject({ excluded: true });
+  });
+
+  it("returns 400 for a bad window and does not call summarize", async () => {
+    const summarize = vi.fn<ApiSummarize>(async () => summaryResult());
+    const { app, db } = await harness({ summarize, model: SUMMARY_MODEL });
+    upsertPeer(db, { peerId: 7, title: "Аня", now: 1 });
+    const headers = summaryHeaders();
+    const cases: Array<{ url: string; payload: unknown }> = [
+      { url: "/api/peers/7/summary", payload: { mode: "since", messageId: 1 } },
+      { url: "/api/peers/7/summary", payload: { mode: "tomorrow" } },
+      { url: "/api/peers/7/summary", payload: {} },
+      { url: "/api/peers/7/summary", payload: [] },
+      { url: "/api/peers/7/summary", payload: { mode: "last" } },
+      { url: "/api/peers/7/summary", payload: { mode: "last", limit: 0 } },
+      { url: "/api/peers/7/summary", payload: { mode: "last", limit: 501 } },
+      { url: "/api/peers/7/summary", payload: { mode: "last", limit: -1 } },
+      { url: "/api/peers/7/summary", payload: { mode: "last", limit: 1.5 } },
+      { url: "/api/peers/7/summary", payload: { mode: "last", limit: "50" } },
+      { url: "/api/peers/7/summary", payload: { mode: "hours", hours: 12 } },
+      { url: "/api/peers/7/summary", payload: { mode: "hours", hours: 0 } },
+      { url: "/api/peers/7/summary", payload: { mode: "hours", hours: 48 } },
+      { url: "/api/peers/7/summary", payload: { mode: "hours", hours: "24" } },
+      { url: "/api/peers/7/summary", payload: { mode: "hours" } },
+      { url: "/api/peers/nope/summary", payload: { mode: "unread" } },
+      { url: "/api/peers/1e2/summary", payload: { mode: "unread" } },
+    ];
+    for (const item of cases) {
+      const response = await app.inject({
+        method: "POST",
+        url: item.url,
+        headers,
+        payload: item.payload as never,
+      });
+      expect(response.statusCode, JSON.stringify(item)).toBe(400);
+      expect(response.json()).toEqual({ error: "Некорректный запрос" });
+    }
+    expect(summarize).not.toHaveBeenCalled();
+  });
+
+  it("maps InvalidSummaryLimitError to 400 without the internal sentence", async () => {
+    const summarize = vi.fn<ApiSummarize>(() => {
+      throw new InvalidSummaryLimitError();
+    });
+    const { app, db } = await harness({ summarize, model: SUMMARY_MODEL });
+    upsertPeer(db, { peerId: 7, title: "Аня", now: 1 });
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/peers/7/summary",
+      headers: summaryHeaders(),
+      payload: { mode: "last", limit: 50 },
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({ error: "Некорректный запрос" });
+    expect(response.body).not.toContain("summary limit");
+    expect(summarize).toHaveBeenCalledOnce();
+  });
+
+  it("maps LlmProviderError to 502 and the owner phrase only", async () => {
+    const leak = 'Bearer secret-token {"choices":[{"message":{"content":"model-body"}}]}';
+    let kind: LlmErrorKind = "auth";
+    const summarize = vi.fn<ApiSummarize>(async () => {
+      throw new LlmProviderError(kind, leak);
+    });
+    const { app, db } = await harness({ summarize, model: SUMMARY_MODEL });
+    upsertPeer(db, { peerId: 7, title: "Аня", now: 1 });
+    const kinds: LlmErrorKind[] = ["auth", "quota", "rate", "context", "refused", "unavailable"];
+    for (const current of kinds) {
+      kind = current;
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/peers/7/summary",
+        headers: summaryHeaders(),
+        payload: { mode: "unread" },
+      });
+      expect(response.statusCode).toBe(502);
+      expect(response.json()).toEqual({ error: summaryFailureText(current) });
+      expect(response.body).not.toContain("secret-token");
+      expect(response.body).not.toContain("model-body");
+      expect(response.body).not.toContain(SUMMARY_MODEL);
+    }
+    expect(tableCount(db, "summaries")).toBe(0);
+  });
+
+  it("returns 200 for an empty window and writes nothing", async () => {
+    const empty = summaryResult({
+      text: "В этом окне нет сообщений",
+      startMessageId: null,
+      endMessageId: null,
+      cached: false,
+      truncated: false,
+    });
+    const summarize = vi.fn<ApiSummarize>(async () => empty);
+    const { app, db } = await harness({ summarize, model: SUMMARY_MODEL });
+    upsertPeer(db, { peerId: 7, title: "Аня", now: 1 });
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/peers/7/summary",
+      headers: summaryHeaders(),
+      payload: { mode: "hours", hours: 24 },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      text: "В этом окне нет сообщений",
+      startMessageId: null,
+      endMessageId: null,
+      cached: false,
+      truncated: false,
+    });
+    expect(tableCount(db, "summaries")).toBe(0);
+    expect(tableCount(db, "peer_reads")).toBe(0);
+    expect(listMessages(db, 7)).toHaveLength(0);
+    expect(summarize).toHaveBeenCalledOnce();
   });
 });
 
