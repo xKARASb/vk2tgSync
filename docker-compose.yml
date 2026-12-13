@@ -1,0 +1,36 @@
+# Не деплоить, пока задача boot не влита: процесс может сразу завершиться.
+# .env читает Compose на хосте и в контекст сборки не входит.
+
+services:
+  app:
+    build: .
+    env_file: .env
+    environment:
+      PORT: "3000"
+      DATA_DIR: /data
+    volumes:
+      - bridge-data:/data
+    restart: unless-stopped
+    expose:
+      - "3000"
+    deploy:
+      replicas: 1
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - app
+    environment:
+      DOMAIN: ${DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  bridge-data:
+  caddy-data:
+  caddy-config:
