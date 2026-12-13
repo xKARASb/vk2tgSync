@@ -1,0 +1,362 @@
+/**
+ * Process entry.
+ *
+ * Startup: config, database, VK auth with the alert incident handler,
+ * Fastify (health, API, static), grammY (owner gate, commands, replies,
+ * push buttons, menu button), then the long poll loop through ingest.
+ * The bot object exists before auth so a dead session can message the owner.
+ * Polling starts only after HTTP is listening.
+ *
+ * SIGINT and SIGTERM stop the poll, the bot, and HTTP, and only then close
+ * the database. This module and config are the only ones that read the
+ * environment.
+ */
+
+import path from "node:path";
+import process from "node:process";
+import { pathToFileURL } from "node:url";
+
+import type Database from "better-sqlite3";
+import type { FastifyInstance } from "fastify";
+import type { Bot } from "grammy";
+
+import { createIngest } from "./bridge/ingest.js";
+import { createOutboundSend } from "./bridge/send.js";
+import { readConfig, type Config, type Env } from "./config.js";
+import { bridgeDbPath, openDatabase } from "./db/open.js";
+import { createApiRegistration } from "./http/routes.js";
+import { createServer, listen, type CreateServerOptions } from "./http/server.js";
+import { createAlerts, type AlertIncident } from "./tg/alerts.js";
+import { createBot, type CreateBotOptions } from "./tg/bot.js";
+import { registerCommands } from "./tg/commands.js";
+import { createPush, registerPushCallbacks } from "./tg/push.js";
+import { registerReplies } from "./tg/reply.js";
+import { createAuth } from "./vk/auth.js";
+import { createVkHttp } from "./vk/http.js";
+import { runVkLongPoll, type RunVkLongPollOptions } from "./vk/longpoll.js";
+import { createVkMethods } from "./vk/methods.js";
+
+/** Label on the owner's chat menu button. It opens the Mini App. */
+export const MENU_BUTTON_TEXT = "Приложение";
+
+export interface Bridge {
+  /** Stop the poll, the bot, and HTTP, then close the database. Idempotent. */
+  stop(): Promise<void>;
+}
+
+/**
+ * Seams for the start/stop test. Production uses the real modules.
+ * `startBot` must not be the real `bot.start` when the test also replaces
+ * `stopBot`, and the other way around: grammY's start talks to Bot API.
+ */
+export interface BridgeOverrides {
+  fetch?: typeof fetch;
+  openDatabase?: (filename: string) => Database.Database;
+  createBot?: (options: CreateBotOptions) => Bot;
+  listen?: (app: FastifyInstance, port: number) => Promise<string>;
+  runLongPoll?: (options: RunVkLongPollOptions) => Promise<void>;
+  startBot?: (bot: Bot) => Promise<void>;
+  stopBot?: (bot: Bot) => Promise<void>;
+  /** Passed to the HTTP server. Omit it to serve `webapp/dist` when that directory exists. */
+  staticRoot?: string;
+  log?: (message: string) => void;
+}
+
+export async function startBridge(config: Config, overrides: BridgeOverrides = {}): Promise<Bridge> {
+  const secrets = [config.tgBotToken, config.vkCookies];
+  const log = (message: string): void => {
+    (overrides.log ?? defaultLog)(redact(message, secrets));
+  };
+  const describe = (error: unknown): string => describeError(error, secrets);
+
+  const controller = new AbortController();
+  const db = (overrides.openDatabase ?? openDatabase)(bridgeDbPath(config.dataDir));
+  let app: FastifyInstance | undefined;
+  let closed = false;
+  let handedOff = false;
+  let stopping: Promise<void> | undefined;
+  let pollTask: Promise<void> | undefined;
+  let pollingTask: Promise<void> | undefined;
+
+  const closeDatabase = (): void => {
+    if (closed) return;
+    closed = true;
+    db.close();
+  };
+
+  const shutdown = async (bot: Bot): Promise<void> => {
+    log("vk2tg stopping");
+    controller.abort();
+    await pollTask?.catch((error: unknown) => {
+      log(`vk2tg long poll stop failed: ${describe(error)}`);
+    });
+    try {
+      await (overrides.stopBot ?? ((running: Bot) => running.stop()))(bot);
+    } catch (error) {
+      log(`vk2tg bot stop failed: ${describe(error)}`);
+    }
+    await pollingTask?.catch(() => undefined);
+    try {
+      await app?.close();
+    } catch (error) {
+      log(`vk2tg http stop failed: ${describe(error)}`);
+    }
+    try {
+      closeDatabase();
+    } catch (error) {
+      log(`vk2tg database close failed: ${describe(error)}`);
+      throw error;
+    }
+    log("vk2tg stopped");
+  };
+
+  try {
+    const bot = (overrides.createBot ?? createBot)({
+      token: config.tgBotToken,
+      ownerId: config.tgOwnerId,
+    });
+    bot.catch((ctx) => {
+      log(`vk2tg bot update failed: ${describe(ctx.error)}`);
+    });
+
+    const alerts = createAlerts({ ownerId: config.tgOwnerId, api: bot.api });
+    const onIncident = (incident: AlertIncident): Promise<boolean> => alerts.notify(incident);
+    const fetchImpl = overrides.fetch ?? globalThis.fetch.bind(globalThis);
+    const sleep = (ms: number): Promise<void> => abortableSleep(ms, controller.signal);
+
+    const auth = createAuth({
+      cookies: config.vkCookies,
+      userAgent: config.vkUserAgent,
+      fetch: fetchImpl,
+      sleep,
+      onIncident,
+    });
+    const http = createVkHttp({
+      version: config.vkApiVersion,
+      userAgent: config.vkUserAgent,
+      fetch: fetchImpl,
+      sleep,
+      log,
+    });
+    const methods = createVkMethods({ auth, http, onIncident });
+    const outbound = createOutboundSend({ db, vk: methods });
+    // Handlers are registered before the first await. Polling starts after HTTP is up.
+    registerCommands(bot, db);
+    registerReplies(bot, db, outbound);
+    registerPushCallbacks(bot, db);
+    const push = createPush({
+      ownerId: config.tgOwnerId,
+      publicBaseUrl: config.publicBaseUrl,
+      db,
+      api: bot.api,
+    });
+    const ingest = createIngest({ db, names: methods, push });
+
+    const stop = (): Promise<void> => {
+      stopping ??= shutdown(bot);
+      return stopping;
+    };
+
+    try {
+      const serverOptions: CreateServerOptions = {
+        registerApi: createApiRegistration({
+          db,
+          botToken: config.tgBotToken,
+          ownerId: config.tgOwnerId,
+          maxAgeSeconds: config.initDataMaxAge,
+          outbound,
+          history: methods,
+        }),
+      };
+      if (overrides.staticRoot !== undefined) serverOptions.staticRoot = overrides.staticRoot;
+      app = await createServer(serverOptions);
+      await (overrides.listen ?? listen)(app, config.port);
+
+      try {
+        await setOwnerMenuButton(bot, config.tgOwnerId, config.publicBaseUrl);
+      } catch (error) {
+        log(`vk2tg menu button failed: ${describe(error)}`);
+      }
+
+      const startBot = overrides.startBot ?? ((running: Bot) => running.start());
+      pollingTask = startBot(bot).then(
+        () => undefined,
+        (error: unknown) => {
+          if (!controller.signal.aborted) log(`vk2tg bot polling failed: ${describe(error)}`);
+        },
+      );
+
+      pollTask = runPoll({
+        config,
+        db,
+        auth,
+        methods,
+        onEvent: async (event) => {
+          await ingest.handle(event);
+        },
+        onNotice: async (notice) => {
+          await bot.api.sendMessage(config.tgOwnerId, notice.text);
+        },
+        fetchImpl,
+        signal: controller.signal,
+        runLongPoll: overrides.runLongPoll ?? runVkLongPoll,
+        log,
+        describe,
+      });
+
+      log(`vk2tg listening on ${config.port}`);
+      handedOff = true;
+      return { stop };
+    } catch (error) {
+      controller.abort();
+      await pollTask?.catch(() => undefined);
+      await app?.close().catch(() => undefined);
+      throw error;
+    }
+  } finally {
+    if (!handedOff) closeDatabase();
+  }
+}
+
+interface PollRun {
+  config: Config;
+  db: Database.Database;
+  auth: ReturnType<typeof createAuth>;
+  methods: ReturnType<typeof createVkMethods>;
+  onEvent: RunVkLongPollOptions["onEvent"];
+  onNotice: NonNullable<RunVkLongPollOptions["onNotice"]>;
+  fetchImpl: typeof fetch;
+  signal: AbortSignal;
+  runLongPoll: (options: RunVkLongPollOptions) => Promise<void>;
+  log: (message: string) => void;
+  describe: (error: unknown) => string;
+}
+
+async function runPoll(run: PollRun): Promise<void> {
+  let selfId: number | undefined;
+  if (!run.signal.aborted) {
+    try {
+      const token = await run.auth.getToken();
+      if (token.userId !== null) selfId = token.userId;
+    } catch (error) {
+      if (run.signal.aborted) return;
+      run.log(`vk2tg token pending: ${run.describe(error)}`);
+    }
+  }
+  if (run.signal.aborted) return;
+  try {
+    await run.runLongPoll({
+      db: run.db,
+      methods: run.methods,
+      onEvent: run.onEvent,
+      onNotice: run.onNotice,
+      fetch: run.fetchImpl,
+      signal: run.signal,
+      userAgent: run.config.vkUserAgent,
+      ...(selfId === undefined ? {} : { selfId }),
+    });
+  } catch (error) {
+    if (run.signal.aborted) return;
+    run.log(`vk2tg long poll stopped: ${run.describe(error)}`);
+  }
+}
+
+/** Menu of the owner's private chat. The URL is the Mini App origin. */
+export async function setOwnerMenuButton(
+  bot: Bot,
+  ownerId: number,
+  publicBaseUrl: string,
+): Promise<void> {
+  await bot.api.setChatMenuButton({
+    chat_id: ownerId,
+    menu_button: {
+      type: "web_app",
+      text: MENU_BUTTON_TEXT,
+      web_app: { url: publicBaseUrl },
+    },
+  });
+}
+
+/**
+ * On SIGINT or SIGTERM, run `stop` once, then exit 0. A failed stop exits 1.
+ * A second signal during shutdown does not start a second stop.
+ */
+export function installShutdown(stop: () => Promise<void>): void {
+  let pending: Promise<void> | undefined;
+  const handler = (): void => {
+    pending ??= stop().then(
+      () => {
+        process.exit(0);
+      },
+      () => {
+        process.exit(1);
+      },
+    );
+  };
+  process.on("SIGINT", handler);
+  process.on("SIGTERM", handler);
+}
+
+/** Load config (exit 1 on a bad environment), start the bridge, and wait for a signal. */
+export async function main(env: Env = process.env): Promise<void> {
+  const config = readConfig(env);
+  const bridge = await startBridge(config);
+  installShutdown(() => bridge.stop());
+}
+
+function defaultLog(message: string): void {
+  process.stderr.write(`${message}\n`);
+}
+
+function describeError(error: unknown, secrets: readonly string[]): string {
+  if (!(error instanceof Error)) return "error";
+  const detail = error.message.trim();
+  const text = detail.length > 0 ? `${error.name}: ${detail}` : error.name;
+  return redact(text, secrets);
+}
+
+function redact(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret.length > 0) out = out.split(secret).join("[redacted]");
+  }
+  return out
+    .replace(/access_token=[^&\s]+/gi, "access_token=[redacted]")
+    .replace(/bot\d+:[A-Za-z0-9_-]+/g, "bot[redacted]");
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const error = new Error("aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function isDirectRun(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined || entry.length === 0) return false;
+  return import.meta.url === pathToFileURL(path.resolve(entry)).href;
+}
+
+if (isDirectRun()) {
+  main().catch((error: unknown) => {
+    process.stderr.write(`vk2tg failed to start: ${describeError(error, [])}\n`);
+    process.exit(1);
+  });
+}
