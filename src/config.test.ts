@@ -4,8 +4,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ConfigError,
   DEFAULT_DATA_DIR,
+  DEFAULT_GIGACHAT_AUTH_URL,
   DEFAULT_GIGACHAT_BASE_URL,
   DEFAULT_GIGACHAT_MODEL,
+  DEFAULT_GIGACHAT_SCOPE,
   DEFAULT_GIGACHAT_TIMEOUT_MS,
   DEFAULT_INITDATA_MAX_AGE,
   DEFAULT_MEDIA_RETENTION_DAYS,
@@ -63,6 +65,8 @@ describe("loadConfig", () => {
         enabled: false,
         model: DEFAULT_GIGACHAT_MODEL,
         baseUrl: DEFAULT_GIGACHAT_BASE_URL,
+        authUrl: DEFAULT_GIGACHAT_AUTH_URL,
+        scope: DEFAULT_GIGACHAT_SCOPE,
         timeoutMs: DEFAULT_GIGACHAT_TIMEOUT_MS,
       },
       mediaRetentionDays: DEFAULT_MEDIA_RETENTION_DAYS,
@@ -74,7 +78,9 @@ describe("loadConfig", () => {
     expect(DEFAULT_PORT).toBe(3000);
     expect(DEFAULT_VK_USER_AGENT).toContain("Chrome/");
     expect(DEFAULT_GIGACHAT_MODEL).toBe("GigaChat");
-    expect(DEFAULT_GIGACHAT_BASE_URL).toBe("https://api.giga.chat");
+    expect(DEFAULT_GIGACHAT_BASE_URL).toBe("https://gigachat.devices.sberbank.ru/api/v1");
+    expect(DEFAULT_GIGACHAT_AUTH_URL).toBe("https://ngw.devices.sberbank.ru:9443/api/v2/oauth");
+    expect(DEFAULT_GIGACHAT_SCOPE).toBe("GIGACHAT_API_PERS");
     expect(DEFAULT_GIGACHAT_TIMEOUT_MS).toBe(60000);
     expect(DEFAULT_MEDIA_RETENTION_DAYS).toBe(14);
   });
@@ -95,6 +101,8 @@ describe("loadConfig", () => {
         GIGACHAT_TOKEN: `  ${GIGA_TOKEN}  `,
         GIGACHAT_MODEL: "  ",
         GIGACHAT_BASE_URL: "",
+        GIGACHAT_AUTH_URL: "  ",
+        GIGACHAT_SCOPE: "",
         GIGACHAT_TIMEOUT_MS: " ",
         MEDIA_RETENTION_DAYS: "",
         MEDIA_MAX_TOTAL_MB: "   ",
@@ -116,6 +124,8 @@ describe("loadConfig", () => {
       enabled: true,
       model: DEFAULT_GIGACHAT_MODEL,
       baseUrl: DEFAULT_GIGACHAT_BASE_URL,
+      authUrl: DEFAULT_GIGACHAT_AUTH_URL,
+      scope: DEFAULT_GIGACHAT_SCOPE,
       timeoutMs: DEFAULT_GIGACHAT_TIMEOUT_MS,
     });
     expect(config.mediaRetentionDays).toBe(DEFAULT_MEDIA_RETENTION_DAYS);
@@ -134,7 +144,9 @@ describe("loadConfig", () => {
           PUBLIC_BASE_URL: "https://bridge.example:8443",
           GIGACHAT_TOKEN: GIGA_TOKEN,
           GIGACHAT_MODEL: "GigaChat-2-Max",
-          GIGACHAT_BASE_URL: "https://gigachat.example",
+          GIGACHAT_BASE_URL: "https://gigachat.example/api/v1",
+          GIGACHAT_AUTH_URL: "https://auth.example/oauth",
+          GIGACHAT_SCOPE: "  GIGACHAT_API_B2B  ",
           GIGACHAT_TIMEOUT_MS: "15000",
           MEDIA_RETENTION_DAYS: "  30  ",
           MEDIA_MAX_TOTAL_MB: "\n256\n",
@@ -152,7 +164,9 @@ describe("loadConfig", () => {
         token: GIGA_TOKEN,
         enabled: true,
         model: "GigaChat-2-Max",
-        baseUrl: "https://gigachat.example",
+        baseUrl: "https://gigachat.example/api/v1",
+        authUrl: "https://auth.example/oauth",
+        scope: "GIGACHAT_API_B2B",
         timeoutMs: 15000,
       },
       mediaRetentionDays: 30,
@@ -258,7 +272,9 @@ describe("loadConfig", () => {
       expect(config.gigachat.enabled).toBe(false);
       expect(config.gigachat.token).toBe("");
       expect(config.gigachat.model).toBe("GigaChat");
-      expect(config.gigachat.baseUrl).toBe("https://api.giga.chat");
+      expect(config.gigachat.baseUrl).toBe("https://gigachat.devices.sberbank.ru/api/v1");
+      expect(config.gigachat.authUrl).toBe("https://ngw.devices.sberbank.ru:9443/api/v2/oauth");
+      expect(config.gigachat.scope).toBe("GIGACHAT_API_PERS");
       expect(config.gigachat.timeoutMs).toBe(60000);
     },
   );
@@ -303,12 +319,21 @@ describe("loadConfig", () => {
   );
 
   it.each([
+    "https://gigachat.devices.sberbank.ru/api/v1",
+    "https://api.giga.chat/v1",
+    "https://gigachat.example",
+  ])("accepts GigaChat base URL %j", (baseUrl) => {
+    expect(loadConfig(validEnv({ GIGACHAT_BASE_URL: baseUrl })).gigachat.baseUrl).toBe(baseUrl);
+  });
+
+  it.each([
     "http://api.giga.chat",
     "http://api.giga.chat/v1",
     "https://api.giga.chat/",
-    "https://api.giga.chat/v1",
-    "https://api.giga.chat/v1/chat/completions",
+    "https://api.giga.chat/v1/",
     "https://api.giga.chat?x=1",
+    "https://api.giga.chat#frag",
+    "https://user:secret@api.giga.chat",
     "HTTPS://api.giga.chat",
     "not-a-url",
   ])("rejects GigaChat base URL %j", (baseUrl) => {
@@ -370,6 +395,25 @@ describe("loadConfig", () => {
     expect(error.message).not.toContain("lots");
     expect(error.message).not.toContain(GIGA_TOKEN);
     expect(error.message).not.toContain(TOKEN);
+  });
+
+  it.each([
+    "http://ngw.devices.sberbank.ru:9443/api/v2/oauth",
+    "https://ngw.devices.sberbank.ru:9443/api/v2/oauth/",
+    "https://ngw.devices.sberbank.ru:9443/api/v2/oauth?x=1",
+    "not-a-url",
+  ])("rejects GigaChat auth URL %j without printing it or the token", (authUrl) => {
+    const error = expectError(
+      validEnv({
+        GIGACHAT_TOKEN: GIGA_TOKEN,
+        GIGACHAT_AUTH_URL: authUrl,
+      }),
+    );
+    expect(error.variables).toEqual(["GIGACHAT_AUTH_URL"]);
+    expect(error.message).toBe("GIGACHAT_AUTH_URL");
+    expect(error.message).not.toContain(GIGA_TOKEN);
+    expect(error.message).not.toContain(authUrl);
+    expect(error.message).not.toContain("ngw.devices");
   });
 
   it("names both bad GigaChat settings and not the token", () => {

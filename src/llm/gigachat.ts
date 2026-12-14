@@ -1,16 +1,17 @@
 /**
  * GigaChat chat-completions client.
  *
- * POST {baseUrl}/v1/chat/completions on https://api.giga.chat.
- * The token is a long-lived API key. Chat completions use the spec scheme
- * "Токен доступа": `Authorization: Bearer <token>`. Basic auth is only for
- * the OAuth token endpoint, which this client does not call. No refresh.
- * `User-Agent` is a fixed client name. The API answers 403 when that header
- * is missing. One completion runs at a time: the personal tariff allows a
- * single in-flight request. Each fetch receives an undici Agent with no
- * proxy, so the call does not follow HTTP_PROXY.
+ * `token` is a GigaChat authorization key. It is exchanged at `authUrl`
+ * (`Authorization: Basic`, `RqUID`, form body `scope`) for an access token.
+ * The access token is cached in memory and refreshed 60 seconds before
+ * `expires_at`. Concurrent refreshes share one exchange. An HTTP 401 from
+ * the API refreshes once and retries the completion. HTTP 403 stays auth
+ * and is not refreshed: the API also returns 403 when `User-Agent` is missing.
  *
- * This module does not read the environment and does not log the token or bodies.
+ * The exchange and the completion use the same undici Agent with no proxy,
+ * so neither follows HTTP_PROXY. TLS uses the process trust store. The image
+ * points NODE_EXTRA_CA_CERTS at the vendored Russian CA. This module does not
+ * read the environment and does not log the key, the access token, or bodies.
  */
 
 import { randomUUID } from "node:crypto";
@@ -32,9 +33,13 @@ export const GIGACHAT_DEFAULT_MAX_TOKENS = 900;
 /** One pause before the single retry of HTTP 429. */
 export const GIGACHAT_RATE_RETRY_MS = 2_000;
 
-const COMPLETIONS_PATH = "/v1/chat/completions";
-/** Fixed client id. Must not include the API key. */
-const USER_AGENT = "vk2tgSync";
+/** Refresh the access token this many milliseconds before `expires_at`. */
+export const GIGACHAT_ACCESS_SKEW_MS = 60_000;
+
+/** Fixed client id. The API answers 403 when this header is missing. Must not include the key. */
+export const GIGACHAT_USER_AGENT = "vk2tgSync";
+
+const COMPLETIONS_PATH = "/chat/completions";
 const GLOBAL_DISPATCHER = Symbol.for("undici.globalDispatcher.1");
 const NO_PROXY_AGENT = "no proxy agent";
 
@@ -53,41 +58,70 @@ export type GigachatFetchInit = {
 export type GigachatFetch = (url: string, init: GigachatFetchInit) => Promise<Response>;
 
 export type CreateGigachatOptions = {
-  /** Long-lived GigaChat API key, sent as-is in the Bearer header. */
+  /** GigaChat authorization key. Sent only as `Authorization: Basic` to `authUrl`. */
   token: string;
   model: string;
-  /** API origin with no path and no trailing slash, for example `https://api.giga.chat`. */
+  /** API prefix with no trailing slash, for example `https://gigachat.devices.sberbank.ru/api/v1`. */
   baseUrl: string;
+  /** Token exchange URL, for example `https://ngw.devices.sberbank.ru:9443/api/v2/oauth`. */
+  authUrl: string;
+  /** OAuth scope, for example `GIGACHAT_API_PERS`. */
+  scope: string;
   /** Aborts one HTTP call after this many milliseconds. */
   timeoutMs: number;
   fetch?: GigachatFetch;
   /**
-   * Dispatcher passed to every fetch. When omitted, a new undici Agent with
-   * no proxy is created.
+   * Dispatcher passed to every fetch, including the token exchange. When omitted,
+   * a new undici Agent with no proxy is created.
    */
   dispatcher?: object;
   /** Aborts an in-flight call when the process stops. */
   signal?: AbortSignal;
+  /** Clock for the access-token cache. Defaults to `Date.now`. */
+  now?: () => number;
 };
 
 type Attempt =
   | { ok: true; completion: LlmCompletion }
-  | { ok: false; error: LlmProviderError; retry: boolean; pause: boolean };
+  | { ok: false; error: LlmProviderError; retry: boolean; pause: boolean; refresh: boolean };
 
 type AgentConstructor = new () => object;
 
 type Queue = <T>(task: () => Promise<T>) => Promise<T>;
 
+type IssuedToken = {
+  accessToken: string;
+  expiresAt: number;
+};
+
+type Flight = {
+  id: number;
+  force: boolean;
+  promise: Promise<IssuedToken>;
+};
+
+type AccessTokens = {
+  get: (force: boolean) => Promise<string>;
+};
+
 export function createGigachat(options: CreateGigachatOptions): LlmProvider {
-  const token = requireToken(options.token);
+  const authKey = requireToken(options.token);
   const model = requireText(options.model, "model");
   const baseUrl = normalizeBaseUrl(options.baseUrl);
+  const authUrl = normalizeBaseUrl(options.authUrl);
+  const scope = requireText(options.scope, "scope");
   const timeoutMs = requireTimeout(options.timeoutMs);
   const fetchImpl = options.fetch ?? defaultFetch;
   const dispatcher = options.dispatcher ?? createDirectAgent();
   const stop = options.signal;
+  const now = options.now ?? Date.now;
   const url = `${baseUrl}${COMPLETIONS_PATH}`;
   const run = createSerialQueue();
+  const tokens = createAccessTokens(
+    () => exchange(fetchImpl, authUrl, scope, authKey, dispatcher, timeoutMs, stop),
+    now,
+  );
+  const load = (force: boolean): Promise<string> => loadAccess(tokens, force);
 
   return {
     complete(messages, callOptions) {
@@ -101,29 +135,161 @@ export function createGigachat(options: CreateGigachatOptions): LlmProvider {
         temperature: finiteOr(callOptions?.temperature, GIGACHAT_DEFAULT_TEMPERATURE),
         max_tokens: finiteOr(callOptions?.maxTokens, GIGACHAT_DEFAULT_MAX_TOKENS),
       });
-      return run(async () => {
+      const pending = (async () => {
         if (stop?.aborted) {
           throw new LlmProviderError("unavailable", "GigaChat request was aborted");
         }
-        return perform(fetchImpl, url, body, token, dispatcher, timeoutMs, stop);
-      });
+        // Outside the completion queue so overlapping callers share one exchange.
+        await load(false);
+        return run(async () => {
+          if (stop?.aborted) {
+            throw new LlmProviderError("unavailable", "GigaChat request was aborted");
+          }
+          const access = await load(false);
+          return perform(fetchImpl, url, body, access, load, dispatcher, timeoutMs, stop);
+        });
+      })();
+      // The caller may attach its catch later (after a timer). Mark the rejection handled now.
+      pending.catch(() => undefined);
+      return pending;
     },
   };
+}
+
+async function loadAccess(tokens: AccessTokens, force: boolean): Promise<string> {
+  try {
+    return await tokens.get(force);
+  } catch (error) {
+    if (error instanceof LlmProviderError) throw error;
+    try {
+      return await tokens.get(force);
+    } catch (second) {
+      if (second instanceof LlmProviderError) throw second;
+      throw new LlmProviderError("unavailable", "GigaChat request failed");
+    }
+  }
+}
+
+function createAccessTokens(exchangeToken: () => Promise<IssuedToken>, now: () => number): AccessTokens {
+  let cached: IssuedToken | undefined;
+  let flight: Flight | undefined;
+  let ticket = 0;
+
+  const begin = (force: boolean): Flight => {
+    const id = ++ticket;
+    const promise = exchangeToken()
+      .then((issued) => {
+        if (id === ticket) cached = issued;
+        return issued;
+      })
+      .finally(() => {
+        if (flight?.id === id) flight = undefined;
+      });
+    const next: Flight = { id, force, promise };
+    flight = next;
+    return next;
+  };
+
+  return {
+    get(force) {
+      const current = now();
+      if (
+        !force &&
+        cached !== undefined &&
+        current < cached.expiresAt - GIGACHAT_ACCESS_SKEW_MS
+      ) {
+        return Promise.resolve(cached.accessToken);
+      }
+      if (force) cached = undefined;
+      const pending = flight !== undefined && !(force && !flight.force) ? flight : begin(force);
+      return pending.promise.then((issued) => issued.accessToken);
+    },
+  };
+}
+
+async function exchange(
+  fetchImpl: GigachatFetch,
+  authUrl: string,
+  scope: string,
+  authKey: string,
+  dispatcher: object,
+  timeoutMs: number,
+  stop: AbortSignal | undefined,
+): Promise<IssuedToken> {
+  const deadline = startDeadline(timeoutMs, stop);
+  try {
+    const response = await fetchImpl(authUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${authKey}`,
+        RqUID: randomUUID(),
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+        "User-Agent": GIGACHAT_USER_AGENT,
+      },
+      body: new URLSearchParams({ scope }).toString(),
+      signal: deadline.signal,
+      dispatcher,
+      redirect: "manual",
+    });
+    if (response.status === 401) {
+      await discard(response);
+      throw new LlmProviderError("auth", "GigaChat returned HTTP 401");
+    }
+    if (response.status !== 200) {
+      await discard(response);
+      throw new LlmProviderError("unavailable", `GigaChat returned HTTP ${response.status}`);
+    }
+    const parsed = await readJson(response);
+    const issued = parsed.ok ? readIssued(parsed.value) : undefined;
+    if (!issued) {
+      throw new LlmProviderError("unavailable", "GigaChat returned a response that could not be read");
+    }
+    return issued;
+  } catch (error) {
+    if (error instanceof LlmProviderError) throw error;
+    if (deadline.signal.aborted || isAbortError(error)) {
+      const timedOut = isTimeout(deadline.signal.reason);
+      throw new LlmProviderError(
+        "unavailable",
+        timedOut ? "GigaChat request timed out" : "GigaChat request was aborted",
+      );
+    }
+    throw error;
+  } finally {
+    deadline.cancel();
+  }
+}
+
+function readIssued(body: unknown): IssuedToken | undefined {
+  if (!isRecord(body)) return undefined;
+  const accessToken = body.access_token;
+  const expiresAt = body.expires_at;
+  if (typeof accessToken !== "string" || accessToken.length === 0) return undefined;
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return undefined;
+  return { accessToken, expiresAt };
 }
 
 async function perform(
   fetchImpl: GigachatFetch,
   url: string,
   body: string,
-  token: string,
+  access: string,
+  reload: (force: boolean) => Promise<string>,
   dispatcher: object,
   timeoutMs: number,
   stop: AbortSignal | undefined,
 ): Promise<LlmCompletion> {
-  const first = await attempt(fetchImpl, url, body, token, dispatcher, timeoutMs, stop);
-  if (first.ok) return first.completion;
-  if (!first.retry || stop?.aborted) throw first.error;
-  if (first.pause) await pause(GIGACHAT_RATE_RETRY_MS, stop);
+  let token = access;
+  let result = await attempt(fetchImpl, url, body, token, dispatcher, timeoutMs, stop);
+  if (result.ok) return result.completion;
+  if (result.refresh && !stop?.aborted) {
+    token = await reload(true);
+    result = await attempt(fetchImpl, url, body, token, dispatcher, timeoutMs, stop);
+    if (result.ok) return result.completion;
+  }
+  if (!result.retry || stop?.aborted) throw result.error;
+  if (result.pause) await pause(GIGACHAT_RATE_RETRY_MS, stop);
   if (stop?.aborted) {
     throw new LlmProviderError("unavailable", "GigaChat request was aborted");
   }
@@ -149,7 +315,7 @@ async function attempt(
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
         Accept: "application/json",
-        "User-Agent": USER_AGENT,
+        "User-Agent": GIGACHAT_USER_AGENT,
         "X-Request-ID": randomUUID(),
       },
       body,
@@ -190,10 +356,10 @@ function fromStatus(status: number): Attempt {
   if (status === 400 || status === 404) {
     return fail("unavailable", `GigaChat returned HTTP ${status}`, false, false);
   }
-  // 401 rejected bearer token. 403 is also authorization (including a missing User-Agent).
-  if (status === 401 || status === 403) {
-    return fail("auth", `GigaChat returned HTTP ${status}`, false, false);
-  }
+  // Rejected access token. Refresh once and retry the completion.
+  if (status === 401) return fail("auth", `GigaChat returned HTTP ${status}`, false, false, true);
+  // Authorization, including a missing User-Agent. A new access token does not fix it.
+  if (status === 403) return fail("auth", `GigaChat returned HTTP ${status}`, false, false);
   // Documented when the model's prepaid tokens are spent. Not listed on the chat operation.
   if (status === 402) return fail("quota", `GigaChat returned HTTP ${status}`, false, false);
   // 413 payload exceeds the context window. 422 is parameter validation, including context.
@@ -236,13 +402,20 @@ function emptyContent(): Attempt {
   return fail("unavailable", "GigaChat returned empty content", false, false);
 }
 
-function fail(kind: LlmErrorKind, message: string, retry: boolean, pauseForRate: boolean): Attempt {
-  return { ok: false, error: new LlmProviderError(kind, message), retry, pause: pauseForRate };
+function fail(
+  kind: LlmErrorKind,
+  message: string,
+  retry: boolean,
+  pauseForRate: boolean,
+  refresh = false,
+): Attempt {
+  return { ok: false, error: new LlmProviderError(kind, message), retry, pause: pauseForRate, refresh };
 }
 
 /**
- * One HTTP call at a time. The next `complete()` waits until the previous one,
- * including its 429 pause and single retry, has settled.
+ * One HTTP completion at a time. The next queued `complete()` waits until the
+ * previous one, including its 401 refresh and its 429 pause, has settled.
+ * Token exchange can overlap across callers and is deduped separately.
  */
 function createSerialQueue(): Queue {
   let tail: Promise<void> = Promise.resolve();
@@ -309,6 +482,8 @@ function defaultFetch(url: string, init: GigachatFetchInit): Promise<Response> {
  * not installed here, and `node:undici` is not a builtin, so the constructor
  * is the global dispatcher — or the no-proxy agent held by EnvHttpProxyAgent
  * when NODE_USE_ENV_PROXY is on. A fresh Agent does not read HTTP_PROXY.
+ * Its TLS context is the process trust store, which includes the vendored
+ * Russian CA when NODE_EXTRA_CA_CERTS points at that file.
  */
 function createDirectAgent(): object {
   const Agent = packagedAgent() ?? builtinAgent();
@@ -412,9 +587,9 @@ function requireText(value: string, name: string): string {
 }
 
 function normalizeBaseUrl(value: string): string {
-  if (typeof value !== "string") throw new Error("GigaChat baseUrl must be a non-empty string");
+  if (typeof value !== "string") throw new Error("GigaChat URL must be a non-empty string");
   const base = value.trim().replace(/\/+$/, "");
-  if (base.length === 0) throw new Error("GigaChat baseUrl must be a non-empty string");
+  if (base.length === 0) throw new Error("GigaChat URL must be a non-empty string");
   return base;
 }
 
