@@ -157,14 +157,16 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
     });
     const methods = createVkMethods({ auth, http, onIncident });
     const outbound = createOutboundSend({ db, vk: methods });
-    // No fetch and no dispatcher: the client builds an undici Agent that ignores HTTP_PROXY.
-    // An empty token skips the client. A test provider is used only while the token is set.
+    // No fetch and no dispatcher: the client builds an undici Agent that ignores HTTP_PROXY
+    // and exchanges the authorization key for an access token. An empty token skips the client.
     const provider = config.gigachat.enabled
       ? (overrides.llmProvider ??
           createGigachat({
             token: config.gigachat.token,
             model: config.gigachat.model,
             baseUrl: config.gigachat.baseUrl,
+            authUrl: config.gigachat.authUrl,
+            scope: config.gigachat.scope,
             timeoutMs: config.gigachat.timeoutMs,
             signal: controller.signal,
           }))

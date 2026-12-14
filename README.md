@@ -19,6 +19,10 @@
 
 Остальные переменные можно не задавать: версия VK `5.291`, каталог базы `/data`, порт `3000`, срок initData сутки. Список и комментарии — в `.env.example`.
 
+Пустой `GIGACHAT_TOKEN` выключает сводку. Это ключ авторизации, не готовый токен доступа: процесс обменивает его на токен и держит токен в памяти. Модель по умолчанию — `GigaChat` (Lite). Адрес API по умолчанию — `https://gigachat.devices.sberbank.ru/api/v1`, обмен — `https://ngw.devices.sberbank.ru:9443/api/v2/oauth`, scope — `GIGACHAT_API_PERS`. Имена переменных: `GIGACHAT_MODEL`, `GIGACHAT_BASE_URL`, `GIGACHAT_AUTH_URL`, `GIGACHAT_SCOPE`, `GIGACHAT_TIMEOUT_MS`.
+
+Запросы к GigaChat идут мимо `HTTP_PROXY`: у клиента свой прямой undici-агент и доверенный российский CA из образа. Если прокси в окружении всё же задан, хост `ngw.devices.sberbank.ru` должен быть в `NO_PROXY` и `no_proxy`. Рядом с ним оставьте `gigachat.devices.sberbank.ru`.
+
 Если обязательной переменной нет, процесс печатает только её имя и выходит с кодом 1. Токен, куки и initData в вывод не попадают.
 
 DNS имени из `DOMAIN` должен указывать на эту машину, порты 80 и 443 открыты. Mini App открывается только по настоящему HTTPS, самоподписанный сертификат не подходит.

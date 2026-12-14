@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { Bot } from "grammy";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { loadConfig } from "./config.js";
+import { loadConfig, DEFAULT_GIGACHAT_AUTH_URL, DEFAULT_GIGACHAT_SCOPE } from "./config.js";
 import { insertMessage } from "./db/messages.js";
 import { bridgeDbPath, openDatabase } from "./db/open.js";
 import { upsertPeer } from "./db/peers.js";
@@ -475,6 +475,8 @@ describe("startBridge", () => {
         token: GIGA_TOKEN,
         model: "GigaChat-2-Pro",
         baseUrl: "https://gigachat.example",
+        authUrl: DEFAULT_GIGACHAT_AUTH_URL,
+        scope: DEFAULT_GIGACHAT_SCOPE,
         timeoutMs: 15_000,
         signal: expect.any(AbortSignal),
       });
@@ -595,6 +597,8 @@ function expectNoGigachatFetch(network: ReturnType<typeof vi.spyOn>): void {
             ? input.url
             : "";
     expect(url).not.toContain("api.giga.chat");
+    expect(url).not.toContain("ngw.devices.sberbank.ru");
+    expect(url).not.toContain("gigachat.devices.sberbank.ru");
   }
 }
 
@@ -638,8 +642,12 @@ async function bootStubs(
 
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (url.includes("api.giga.chat")) {
-      throw new Error("vk fetch was asked for api.giga.chat");
+    if (
+      url.includes("api.giga.chat") ||
+      url.includes("ngw.devices.sberbank.ru") ||
+      url.includes("gigachat.devices.sberbank.ru")
+    ) {
+      throw new Error("vk fetch was asked for GigaChat");
     }
     const headers = new Headers(init?.headers);
     if (url !== VKME_MINT_URL || headers.get("cookie") !== COOKIES) {

@@ -43,7 +43,7 @@ export type LlmErrorKind = "auth" | "quota" | "rate" | "context" | "refused" | "
 /**
  * Typed failure from an LLM provider. `kind` is the only field callers branch on.
  *
- * - auth: HTTP 401, or HTTP 403 (authorization; a missing User-Agent is one cause)
+ * - auth: HTTP 401 from token exchange or from the API after one refresh, or HTTP 403 (a missing User-Agent is one cause)
  * - quota: HTTP 402, the model's token balance is spent
  * - rate: HTTP 429 after one pause
  * - context: HTTP 413 or HTTP 422 that splitting could not fix

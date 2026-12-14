@@ -10,7 +10,11 @@ export const DEFAULT_PORT = 3000;
  * `GigaChat` as Lite, the cheapest tier (same price as the `GigaChat-2` alias).
  */
 export const DEFAULT_GIGACHAT_MODEL = "GigaChat";
-export const DEFAULT_GIGACHAT_BASE_URL = "https://api.giga.chat";
+/** API prefix. The client appends `/chat/completions`. */
+export const DEFAULT_GIGACHAT_BASE_URL = "https://gigachat.devices.sberbank.ru/api/v1";
+/** Token exchange. `ngw.devices.sberbank.ru` must stay in `NO_PROXY`. */
+export const DEFAULT_GIGACHAT_AUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth";
+export const DEFAULT_GIGACHAT_SCOPE = "GIGACHAT_API_PERS";
 export const DEFAULT_GIGACHAT_TIMEOUT_MS = 60000;
 /** Days a stored attachment stays on disk when MEDIA_RETENTION_DAYS is empty. */
 export const DEFAULT_MEDIA_RETENTION_DAYS = 14;
@@ -25,10 +29,15 @@ export const DEFAULT_VK_USER_AGENT =
 export type Env = Readonly<Record<string, string | undefined>>;
 
 export type GigaChatConfig = {
+  /** Authorization key. Empty disables summary. Never an access token. */
   token: string;
   enabled: boolean;
   model: string;
+  /** HTTPS API prefix, path allowed, no trailing slash. */
   baseUrl: string;
+  /** HTTPS token-exchange URL, path allowed, no trailing slash. */
+  authUrl: string;
+  scope: string;
   timeoutMs: number;
 };
 
@@ -201,10 +210,22 @@ function readDomain(
 }
 
 function readGigaChat(env: Env, problems: string[]): GigaChatConfig | undefined {
-  // Empty token disables summary. The value is opaque and is never copied into errors.
+  // Empty token disables summary. The value is an authorization key and is never copied into errors.
   const token = optionalString(env.GIGACHAT_TOKEN) ?? "";
   const model = optionalString(env.GIGACHAT_MODEL) ?? DEFAULT_GIGACHAT_MODEL;
-  const baseUrl = readGigaChatBaseUrl(env.GIGACHAT_BASE_URL, problems);
+  const baseUrl = readHttpsSetting(
+    env.GIGACHAT_BASE_URL,
+    "GIGACHAT_BASE_URL",
+    DEFAULT_GIGACHAT_BASE_URL,
+    problems,
+  );
+  const authUrl = readHttpsSetting(
+    env.GIGACHAT_AUTH_URL,
+    "GIGACHAT_AUTH_URL",
+    DEFAULT_GIGACHAT_AUTH_URL,
+    problems,
+  );
+  const scope = optionalString(env.GIGACHAT_SCOPE) ?? DEFAULT_GIGACHAT_SCOPE;
   const timeoutMs = readOptionalInt(
     env.GIGACHAT_TIMEOUT_MS,
     "GIGACHAT_TIMEOUT_MS",
@@ -212,7 +233,7 @@ function readGigaChat(env: Env, problems: string[]): GigaChatConfig | undefined 
     parseGigaChatTimeout,
     problems,
   );
-  if (baseUrl === undefined || timeoutMs === undefined) {
+  if (baseUrl === undefined || authUrl === undefined || timeoutMs === undefined) {
     return undefined;
   }
   return {
@@ -220,21 +241,26 @@ function readGigaChat(env: Env, problems: string[]): GigaChatConfig | undefined 
     enabled: token !== "",
     model,
     baseUrl,
+    authUrl,
+    scope,
     timeoutMs,
   };
 }
 
-function readGigaChatBaseUrl(raw: string | undefined, problems: string[]): string | undefined {
+function readHttpsSetting(
+  raw: string | undefined,
+  name: string,
+  fallback: string,
+  problems: string[],
+): string | undefined {
   const value = optionalString(raw);
-  if (value === undefined) {
-    return DEFAULT_GIGACHAT_BASE_URL;
-  }
-  const parsed = parsePublicBaseUrl(value);
+  if (value === undefined) return fallback;
+  const parsed = parseHttpsUrl(value);
   if (parsed === undefined) {
-    problems.push("GIGACHAT_BASE_URL");
+    problems.push(name);
     return undefined;
   }
-  return parsed.origin;
+  return parsed;
 }
 
 /** Empty means no cap (null). A present value must be an integer greater than zero. */
@@ -322,6 +348,22 @@ function parseGigaChatTimeout(value: string): number | undefined {
     return undefined;
   }
   return parsed;
+}
+
+/** HTTPS URL with an optional path. No query, hash, userinfo, or trailing slash. */
+function parseHttpsUrl(value: string): string | undefined {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "") return undefined;
+  if (url.search !== "" || url.hash !== "" || url.hostname === "") return undefined;
+  if (value.endsWith("/")) return undefined;
+  const path = url.pathname === "/" ? "" : url.pathname;
+  if (`${url.origin}${path}` !== value) return undefined;
+  return value;
 }
 
 function parsePublicBaseUrl(value: string): PublicBaseUrl | undefined {
