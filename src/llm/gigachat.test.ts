@@ -14,7 +14,7 @@ import {
 import { LlmProviderError, type LlmMessage, type LlmProvider } from "./provider.js";
 
 const TOKEN = "giga-secret-token";
-const MODEL = "GigaChat-2";
+const MODEL = "GigaChat";
 const BASE_URL = "https://api.giga.chat";
 const DISPATCHER = { marker: "direct-agent" };
 const UUID =
@@ -44,6 +44,8 @@ describe("createGigachat", () => {
     expect(call.headers.Authorization).toBe(`Bearer ${TOKEN}`);
     expect(call.headers.Accept).toBe("application/json");
     expect(call.headers["Content-Type"]).toBe("application/json");
+    expect(call.headers["User-Agent"]).toBe("vk2tgSync");
+    expect(call.headers["User-Agent"]).not.toContain(TOKEN);
     expect(call.headers["X-Request-ID"]).toMatch(UUID);
     expect(call.url).not.toContain(TOKEN);
     expect(JSON.stringify(call.headers)).not.toContain("function_call");
@@ -73,10 +75,14 @@ describe("createGigachat", () => {
     expect(JSON.parse(call.body)).toMatchObject({ temperature: 0, max_tokens: 100 });
   });
 
-  it("maps 401, 402, and 422 without a retry", async () => {
+  it("maps chat error statuses without a retry", async () => {
     const cases = [
+      { status: 400, kind: "unavailable" },
       { status: 401, kind: "auth" },
       { status: 402, kind: "quota" },
+      { status: 403, kind: "auth" },
+      { status: 404, kind: "unavailable" },
+      { status: 413, kind: "context" },
       { status: 422, kind: "context" },
     ] as const;
 

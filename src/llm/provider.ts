@@ -43,12 +43,12 @@ export type LlmErrorKind = "auth" | "quota" | "rate" | "context" | "refused" | "
 /**
  * Typed failure from an LLM provider. `kind` is the only field callers branch on.
  *
- * - auth: HTTP 401
- * - quota: HTTP 402
+ * - auth: HTTP 401, or HTTP 403 (authorization; a missing User-Agent is one cause)
+ * - quota: HTTP 402, the model's token balance is spent
  * - rate: HTTP 429 after one pause
- * - context: HTTP 422 that splitting could not fix
+ * - context: HTTP 413 or HTTP 422 that splitting could not fix
  * - refused: HTTP 200 with finish_reason blacklist
- * - unavailable: network, timeout, HTTP 500 after one try, or empty content
+ * - unavailable: network, timeout, HTTP 400, HTTP 404, HTTP 500 after one try, or empty content
  */
 export class LlmProviderError extends Error {
   readonly kind: LlmErrorKind;
