@@ -73,7 +73,7 @@ describe("loadConfig", () => {
     expect(DEFAULT_INITDATA_MAX_AGE).toBe(86400);
     expect(DEFAULT_PORT).toBe(3000);
     expect(DEFAULT_VK_USER_AGENT).toContain("Chrome/");
-    expect(DEFAULT_GIGACHAT_MODEL).toBe("GigaChat-2");
+    expect(DEFAULT_GIGACHAT_MODEL).toBe("GigaChat");
     expect(DEFAULT_GIGACHAT_BASE_URL).toBe("https://api.giga.chat");
     expect(DEFAULT_GIGACHAT_TIMEOUT_MS).toBe(60000);
     expect(DEFAULT_MEDIA_RETENTION_DAYS).toBe(14);
@@ -257,7 +257,7 @@ describe("loadConfig", () => {
       const config = loadConfig(validEnv({ GIGACHAT_TOKEN: token }));
       expect(config.gigachat.enabled).toBe(false);
       expect(config.gigachat.token).toBe("");
-      expect(config.gigachat.model).toBe("GigaChat-2");
+      expect(config.gigachat.model).toBe("GigaChat");
       expect(config.gigachat.baseUrl).toBe("https://api.giga.chat");
       expect(config.gigachat.timeoutMs).toBe(60000);
     },

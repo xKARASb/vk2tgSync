@@ -4,7 +4,12 @@ export const DEFAULT_VK_API_VERSION = "5.291";
 export const DEFAULT_DATA_DIR = "/data";
 export const DEFAULT_INITDATA_MAX_AGE = 86400;
 export const DEFAULT_PORT = 3000;
-export const DEFAULT_GIGACHAT_MODEL = "GigaChat-2";
+/**
+ * Base chat model from the GigaChat OpenAPI text example.
+ * The spec's other chat ids are Pro, Max, and Ultra. The tariff prices
+ * `GigaChat` as Lite, the cheapest tier (same price as the `GigaChat-2` alias).
+ */
+export const DEFAULT_GIGACHAT_MODEL = "GigaChat";
 export const DEFAULT_GIGACHAT_BASE_URL = "https://api.giga.chat";
 export const DEFAULT_GIGACHAT_TIMEOUT_MS = 60000;
 /** Days a stored attachment stays on disk when MEDIA_RETENTION_DAYS is empty. */

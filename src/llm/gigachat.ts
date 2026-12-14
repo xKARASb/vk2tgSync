@@ -1,11 +1,14 @@
 /**
  * GigaChat chat-completions client.
  *
- * The token is a long-lived API key argument. It is sent as
- * `Authorization: Bearer <token>` with no OAuth, no ngw call, and no refresh.
- * One completion runs at a time: the personal tariff allows a single in-flight
- * request. Each fetch receives an undici Agent with no proxy, so the call does
- * not follow HTTP_PROXY.
+ * POST {baseUrl}/v1/chat/completions on https://api.giga.chat.
+ * The token is a long-lived API key. Chat completions use the spec scheme
+ * "Токен доступа": `Authorization: Bearer <token>`. Basic auth is only for
+ * the OAuth token endpoint, which this client does not call. No refresh.
+ * `User-Agent` is a fixed client name. The API answers 403 when that header
+ * is missing. One completion runs at a time: the personal tariff allows a
+ * single in-flight request. Each fetch receives an undici Agent with no
+ * proxy, so the call does not follow HTTP_PROXY.
  *
  * This module does not read the environment and does not log the token or bodies.
  */
@@ -30,6 +33,8 @@ export const GIGACHAT_DEFAULT_MAX_TOKENS = 900;
 export const GIGACHAT_RATE_RETRY_MS = 2_000;
 
 const COMPLETIONS_PATH = "/v1/chat/completions";
+/** Fixed client id. Must not include the API key. */
+const USER_AGENT = "vk2tgSync";
 const GLOBAL_DISPATCHER = Symbol.for("undici.globalDispatcher.1");
 const NO_PROXY_AGENT = "no proxy agent";
 
@@ -144,6 +149,7 @@ async function attempt(
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
         Accept: "application/json",
+        "User-Agent": USER_AGENT,
         "X-Request-ID": randomUUID(),
       },
       body,
@@ -180,9 +186,20 @@ async function readResponse(response: Response): Promise<Attempt> {
 }
 
 function fromStatus(status: number): Attempt {
-  if (status === 401) return fail("auth", `GigaChat returned HTTP ${status}`, false, false);
+  // 400 bad request and 404 unknown model will not succeed on a retry.
+  if (status === 400 || status === 404) {
+    return fail("unavailable", `GigaChat returned HTTP ${status}`, false, false);
+  }
+  // 401 rejected bearer token. 403 is also authorization (including a missing User-Agent).
+  if (status === 401 || status === 403) {
+    return fail("auth", `GigaChat returned HTTP ${status}`, false, false);
+  }
+  // Documented when the model's prepaid tokens are spent. Not listed on the chat operation.
   if (status === 402) return fail("quota", `GigaChat returned HTTP ${status}`, false, false);
-  if (status === 422) return fail("context", `GigaChat returned HTTP ${status}`, false, false);
+  // 413 payload exceeds the context window. 422 is parameter validation, including context.
+  if (status === 413 || status === 422) {
+    return fail("context", `GigaChat returned HTTP ${status}`, false, false);
+  }
   if (status === 429) return fail("rate", `GigaChat returned HTTP ${status}`, true, true);
   if (status === 500) return fail("unavailable", `GigaChat returned HTTP ${status}`, true, false);
   return fail("unavailable", `GigaChat returned HTTP ${status}`, false, false);
