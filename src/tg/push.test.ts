@@ -1262,6 +1262,15 @@ describe("stored media", () => {
         expect(textOf(textCall(omitted.calls))).toContain("https://vk.ru/doc7_1");
 
         const thrown = mediaApi();
+        const thrownRowId = insertMessage(db, {
+          peerId: 10,
+          vkMessageId: 4,
+          direction: "in",
+          senderName: "Ann",
+          body: "",
+          createdAt: 31,
+          media: JSON.stringify([{ kind: "doc", ownerId: 7, id: 1, title: "a.pdf" }]),
+        }).message.id;
         const readMedia: PushMediaReader = () => {
           throw new Error("disk");
         };
@@ -1273,7 +1282,7 @@ describe("stored media", () => {
           dataDir: STUB_DIR,
           readMedia,
         }).send({
-          messageRowId: rowId,
+          messageRowId: thrownRowId,
           peerId: 10,
           title: "Ann",
           senderName: "Ann",

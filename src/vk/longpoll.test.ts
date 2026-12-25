@@ -12,6 +12,8 @@ import {
   LP_VERSION,
   LP_VERSION_KEY,
   LP_WAIT_SECONDS,
+  BACKOFF_MAX_MS,
+  nextBackoff,
   runVkLongPoll,
   type LongPollNotice,
 } from "./longpoll.js";
@@ -607,8 +609,77 @@ describe("transport", () => {
   });
 });
 
+describe("supervision", () => {
+  it("caps backoff at 30s", () => {
+    expect(nextBackoff(1_000)).toBe(2_000);
+    expect(nextBackoff(16_000)).toBe(BACKOFF_MAX_MS);
+    expect(nextBackoff(BACKOFF_MAX_MS)).toBe(BACKOFF_MAX_MS);
+  });
+
+  it("restarts after an unexpected error, backs off with a cap, and catches up from pts", async () => {
+    const db = openDatabase(":memory:");
+    setLpPts(db, "5");
+    const controller = new AbortController();
+    const sleeps: number[] = [];
+    const logs: string[] = [];
+    const events: string[] = [];
+    let servers = 0;
+    let checks = 0;
+
+    try {
+      await runVkLongPoll({
+        db,
+        signal: controller.signal,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+        log: (message) => {
+          logs.push(message);
+        },
+        methods: {
+          async getLongPollServer() {
+            servers += 1;
+            if (servers <= 6) throw new Error("socket exploded");
+            return server({ ts: "40", pts: "80" });
+          },
+          async getLongPollHistory(input) {
+            expect(input.pts).toBe("5");
+            return history({
+              newPts: "9",
+              messages: [message({ id: 1, peerId: 9, text: "missed" })],
+            });
+          },
+        },
+        fetch: async () => {
+          checks += 1;
+          if (checks === 1) {
+            return new Response(JSON.stringify({ ts: "41", updates: [] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          controller.abort();
+          throw new DOMException("The operation was aborted", "AbortError");
+        },
+        onEvent: (event) => {
+          events.push(event.text);
+        },
+      });
+
+      expect(events).toEqual(["missed"]);
+      expect(getLpPts(db)).toBe("9");
+      expect(sleeps).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000]);
+      expect(sleeps.every((ms) => ms <= BACKOFF_MAX_MS)).toBe(true);
+      expect(logs.filter((line) => line.includes("socket exploded")).length).toBe(6);
+      expect(servers).toBe(7);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("delivery", () => {
-  it("does not advance ts or pts when the consumer throws mid-batch", async () => {
+  it("keeps polling after the consumer throws mid-batch", async () => {
     const db = openDatabase(":memory:");
     const script = play(db, [
       { op: "server", result: server({ ts: "3", pts: "50" }) },
@@ -624,27 +695,34 @@ describe("delivery", () => {
           ],
         }),
       },
+      {
+        op: "check",
+        expect: { server: HOST, key: KEY, ts: "4", version: 21 },
+        body: JSON.stringify({ ts: "5", updates: [] }),
+      },
     ]);
     let seen = 0;
 
     try {
-      await expect(
-        script.run({
-          onEvent: () => {
-            seen += 1;
-            if (seen === 2) throw new Error("boom");
-          },
-        }),
-      ).rejects.toThrow("boom");
+      const result = await script.run({
+        onEvent: () => {
+          seen += 1;
+          if (seen === 2) throw new Error("boom");
+        },
+      });
       expect(seen).toBe(2);
-      expect(getLpTs(db)).toBeNull();
-      expect(getLpPts(db)).toBe("50");
+      expect(result.events.map((event) => event.text)).toEqual(["first", "second"]);
+      expect(getLpTs(db)).toBe("5");
+      expect(getLpPts(db)).toBe("999");
+      expect(result.logs.some((line) => line.includes("event failed") && line.includes("boom"))).toBe(
+        true,
+      );
     } finally {
       db.close();
     }
   });
 
-  it("does not advance pts when the consumer throws during history", async () => {
+  it("advances pts and keeps polling when the consumer throws during history", async () => {
     const db = openDatabase(":memory:");
     setLpPts(db, "5");
     const script = play(db, [
@@ -657,17 +735,22 @@ describe("delivery", () => {
           messages: [message({ id: 1, peerId: 9, text: "gap" })],
         }),
       },
+      {
+        op: "check",
+        expect: { server: HOST, key: KEY, ts: "3", version: 21 },
+        body: JSON.stringify({ ts: "4", updates: [] }),
+      },
     ]);
 
     try {
-      await expect(
-        script.run({
-          onEvent: () => {
-            throw new Error("boom");
-          },
-        }),
-      ).rejects.toThrow("boom");
-      expect(getLpPts(db)).toBe("5");
+      const result = await script.run({
+        onEvent: () => {
+          throw new Error("boom");
+        },
+      });
+      expect(getLpPts(db)).toBe("9");
+      expect(getLpTs(db)).toBe("4");
+      expect(result.logs.some((line) => line.includes("event failed"))).toBe(true);
     } finally {
       db.close();
     }

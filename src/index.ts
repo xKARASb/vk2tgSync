@@ -6,7 +6,10 @@
  * commands, summary, replies, push buttons, menu button), media cleanup,
  * then the long poll loop through ingest.
  * The bot object exists before auth so a dead session can message the owner.
- * Polling starts only after HTTP is listening.
+ * Polling starts only after HTTP is listening. `/healthz` is degraded when
+ * the poll loop has not completed a cycle for two minutes. After three
+ * minutes the process exits 1 so Docker can restart it. Catch-up uses
+ * `lp_pts`, and undelivered inbound rows are retried.
  *
  * SIGINT and SIGTERM stop the poll, the bot, HTTP, and media cleanup, and
  * only then close the database. This module and config are the only ones
@@ -42,8 +45,15 @@ import { registerReplies } from "./tg/reply.js";
 import { registerSummary } from "./tg/summary.js";
 import { createAuth } from "./vk/auth.js";
 import { createVkHttp } from "./vk/http.js";
-import { runVkLongPoll, type RunVkLongPollOptions } from "./vk/longpoll.js";
+import {
+  BACKOFF_MAX_MS,
+  BACKOFF_START_MS,
+  nextBackoff,
+  runVkLongPoll,
+  type RunVkLongPollOptions,
+} from "./vk/longpoll.js";
 import { createVkMethods } from "./vk/methods.js";
+import { POLL_WATCHDOG_INTERVAL_MS, createPollHealth } from "./vk/poll-health.js";
 
 /** Label on the owner's chat menu button. It opens the Mini App. */
 export const MENU_BUTTON_TEXT = "Приложение";
@@ -75,6 +85,16 @@ export interface BridgeOverrides {
    * Omit it and boot builds the client. An empty token ignores this.
    */
   llmProvider?: LlmProvider;
+  /** Clock for poll health. Tests pass a stub. */
+  nowMs?: () => number;
+  pollStaleMs?: number;
+  pollWatchdogMs?: number;
+  watchdogIntervalMs?: number;
+  /**
+   * Last-resort restart. Production exits 1 so Docker `restart: unless-stopped`
+   * starts the container again. Tests pass a stub.
+   */
+  exitProcess?: (code: number) => void;
 }
 
 export async function startBridge(config: Config, overrides: BridgeOverrides = {}): Promise<Bridge> {
@@ -93,6 +113,12 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
   let stopping: Promise<void> | undefined;
   let pollTask: Promise<void> | undefined;
   let pollingTask: Promise<void> | undefined;
+  let watchdog: ReturnType<typeof setInterval> | undefined;
+  const health = createPollHealth({
+    now: overrides.nowMs ?? Date.now,
+    ...(overrides.pollStaleMs === undefined ? {} : { staleMs: overrides.pollStaleMs }),
+    ...(overrides.pollWatchdogMs === undefined ? {} : { watchdogMs: overrides.pollWatchdogMs }),
+  });
 
   const closeDatabase = (): void => {
     if (closed) return;
@@ -102,6 +128,10 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
 
   const shutdown = async (bot: Bot): Promise<void> => {
     log("vk2tg stopping");
+    if (watchdog !== undefined) {
+      clearInterval(watchdog);
+      watchdog = undefined;
+    }
     stopMediaFiles();
     controller.abort();
     await pollTask?.catch((error: unknown) => {
@@ -189,6 +219,8 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
       api: bot.api,
       dataDir: config.dataDir,
       readMedia: readMediaFile,
+      sleep,
+      log,
     });
     const ingest = createIngest({
       db,
@@ -197,6 +229,7 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
       getById,
       download: fetchImpl,
       store: { dataDir: config.dataDir },
+      log,
     });
 
     const stop = (): Promise<void> => {
@@ -238,6 +271,8 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
         },
       };
       if (overrides.staticRoot !== undefined) serverOptions.staticRoot = overrides.staticRoot;
+      serverOptions.healthz = () =>
+        health.isStale() ? { ok: false, body: "degraded" } : { ok: true, body: "ok" };
       app = await createServer(serverOptions);
       await (overrides.listen ?? listen)(app, config.port);
 
@@ -255,6 +290,15 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
         },
       );
 
+      const retryUndelivered = async (): Promise<void> => {
+        try {
+          await ingest.retryUndelivered();
+        } catch (error) {
+          log(`vk2tg undelivered retry failed: ${describe(error)}`);
+        }
+      };
+      await retryUndelivered();
+
       pollTask = runPoll({
         config,
         db,
@@ -266,12 +310,30 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
         onNotice: async (notice) => {
           await bot.api.sendMessage(config.tgOwnerId, notice.text);
         },
+        onCycle: async () => {
+          health.markCycle();
+          await retryUndelivered();
+        },
         fetchImpl,
         signal: controller.signal,
+        sleep,
         runLongPoll: overrides.runLongPoll ?? runVkLongPoll,
         log,
         describe,
       });
+
+      const exitProcess = overrides.exitProcess ?? ((code: number) => {
+        process.exit(code);
+      });
+      watchdog = setInterval(() => {
+        if (controller.signal.aborted) return;
+        if (!health.isWatchdogExpired()) return;
+        log("vk2tg poll stalled, exiting");
+        void stop().finally(() => {
+          exitProcess(1);
+        });
+      }, overrides.watchdogIntervalMs ?? POLL_WATCHDOG_INTERVAL_MS);
+      watchdog.unref?.();
 
       startMediaFiles({
         db,
@@ -283,6 +345,10 @@ export async function startBridge(config: Config, overrides: BridgeOverrides = {
       handedOff = true;
       return { stop };
     } catch (error) {
+      if (watchdog !== undefined) {
+        clearInterval(watchdog);
+        watchdog = undefined;
+      }
       controller.abort();
       stopMediaFiles();
       await pollTask?.catch(() => undefined);
@@ -304,8 +370,10 @@ interface PollRun {
   methods: ReturnType<typeof createVkMethods>;
   onEvent: RunVkLongPollOptions["onEvent"];
   onNotice: NonNullable<RunVkLongPollOptions["onNotice"]>;
+  onCycle: NonNullable<RunVkLongPollOptions["onCycle"]>;
   fetchImpl: typeof fetch;
   signal: AbortSignal;
+  sleep: (ms: number) => Promise<void>;
   runLongPoll: (options: RunVkLongPollOptions) => Promise<void>;
   log: (message: string) => void;
   describe: (error: unknown) => string;
@@ -322,21 +390,34 @@ async function runPoll(run: PollRun): Promise<void> {
       run.log(`vk2tg token pending: ${run.describe(error)}`);
     }
   }
-  if (run.signal.aborted) return;
-  try {
-    await run.runLongPoll({
-      db: run.db,
-      methods: run.methods,
-      onEvent: run.onEvent,
-      onNotice: run.onNotice,
-      fetch: run.fetchImpl,
-      signal: run.signal,
-      userAgent: run.config.vkUserAgent,
-      ...(selfId === undefined ? {} : { selfId }),
-    });
-  } catch (error) {
-    if (run.signal.aborted) return;
-    run.log(`vk2tg long poll stopped: ${run.describe(error)}`);
+  let backoff = BACKOFF_START_MS;
+  while (!run.signal.aborted) {
+    try {
+      await run.runLongPoll({
+        db: run.db,
+        methods: run.methods,
+        onEvent: run.onEvent,
+        onNotice: run.onNotice,
+        onCycle: run.onCycle,
+        fetch: run.fetchImpl,
+        sleep: run.sleep,
+        signal: run.signal,
+        userAgent: run.config.vkUserAgent,
+        ...(selfId === undefined ? {} : { selfId }),
+      });
+      if (run.signal.aborted) return;
+      run.log("vk2tg long poll returned");
+    } catch (error) {
+      if (run.signal.aborted) return;
+      run.log(`vk2tg long poll error: ${run.describe(error)}`);
+    }
+    try {
+      await run.sleep(backoff);
+    } catch {
+      return;
+    }
+    backoff = nextBackoff(backoff);
+    if (backoff > BACKOFF_MAX_MS) backoff = BACKOFF_MAX_MS;
   }
 }
 

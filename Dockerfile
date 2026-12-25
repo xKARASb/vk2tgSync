@@ -42,4 +42,10 @@ RUN mkdir -p /data
 
 EXPOSE 3000
 
+# Fails when /healthz reports the poll loop stalled (HTTP 503). Restart of an
+# unhealthy container is not done by HEALTHCHECK itself: the process watchdog
+# exits 1 after a longer stall, and restart: unless-stopped starts it again.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
 CMD ["node", "dist/index.js"]

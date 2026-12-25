@@ -9,6 +9,7 @@ import { summarizeAttachments } from "../vk/attachments.js";
 import type { Inbound } from "../vk/events.js";
 import { parseMedia } from "../vk/media.js";
 import { createIngest, type Ingest, type IngestMediaStore, type IngestNames } from "./ingest.js";
+import { runVkLongPoll } from "../vk/longpoll.js";
 
 type Bridge = ReturnType<typeof openDatabase>;
 
@@ -335,6 +336,141 @@ describe("createIngest", () => {
       expect(other.action).toBe("pushed");
       expect(rig.sent).toHaveLength(2);
       expect(other.message?.tgMessageId).toBe(702);
+    });
+  });
+
+  it("keeps the row undelivered when telegram send fails and does not throw", async () => {
+    await withMemory(async (db) => {
+      const names: IngestNames = {
+        resolvePeerTitle: async () => "Аня",
+        resolveSenderName: async () => "Аня",
+      };
+      const push = createPush({
+        ownerId: OWNER_ID,
+        publicBaseUrl: BASE_URL,
+        db,
+        api: {
+          async sendMessage() {
+            throw new Error("telegram down");
+          },
+        },
+      });
+      const ingest = createIngest({ db, names, push, now: () => NOW });
+      const result = await ingest.handle(
+        event({ peerId: 7, vkMessageId: 11, senderVkId: 7, text: "привет" }),
+      );
+      expect(result).toMatchObject({
+        action: "stored",
+        reason: "undelivered",
+        message: { body: "привет", tgMessageId: null },
+      });
+      expect(listMessages(db, 7)).toHaveLength(1);
+    });
+  });
+
+  it("retries already-stored incoming text and media rows without duplicating a later send", async () => {
+    await withMemory(async (db) => {
+      upsertPeer(db, { peerId: 7, title: "Аня", now: 1 });
+      const text = insertMessage(db, {
+        peerId: 7,
+        vkMessageId: 11,
+        direction: "in",
+        senderName: "Аня",
+        body: "после сбоя",
+        createdAt: NOW - 60,
+      });
+      const media = insertMessage(db, {
+        peerId: 7,
+        vkMessageId: 12,
+        direction: "in",
+        senderName: "Аня",
+        body: "",
+        extra: PHOTO_HTML,
+        media: JSON.stringify([{ kind: "photo", ownerId: 1, id: 2 }]),
+        createdAt: NOW - 30,
+      });
+      insertMessage(db, {
+        peerId: 7,
+        vkMessageId: 13,
+        direction: "in",
+        body: "старое",
+        createdAt: NOW - 8 * 24 * 60 * 60,
+      });
+      const rig = createRig(db, { titles: { 7: "Аня" }, senders: { 7: "Аня" } });
+
+      await rig.ingest.retryUndelivered();
+      expect(rig.sent).toHaveLength(2);
+      expect(rig.sent[0]?.text).toContain("после сбоя");
+      expect(rig.sent[1]?.text).toContain(PHOTO_HTML);
+      expect(listMessages(db, 7).find((row) => row.id === text.message.id)?.tgMessageId).toBe(701);
+      expect(listMessages(db, 7).find((row) => row.id === media.message.id)?.tgMessageId).toBe(702);
+
+      await rig.ingest.retryUndelivered();
+      const echo = await rig.ingest.handle(
+        event({ peerId: 7, vkMessageId: 11, senderVkId: 7, text: "эхо" }),
+      );
+      expect(echo.reason).toBe("duplicate");
+      expect(rig.sent).toHaveLength(2);
+    });
+  });
+
+  it("does not stop the long poll loop when telegram send fails", async () => {
+    await withMemory(async (db) => {
+      const names: IngestNames = {
+        resolvePeerTitle: async () => "Аня",
+        resolveSenderName: async () => "Аня",
+      };
+      let sends = 0;
+      const push = createPush({
+        ownerId: OWNER_ID,
+        publicBaseUrl: BASE_URL,
+        db,
+        api: {
+          async sendMessage() {
+            sends += 1;
+            throw new Error("HttpError: Network request for 'sendMessage' failed!");
+          },
+        },
+      });
+      const ingest = createIngest({ db, names, push, now: () => NOW });
+      const controller = new AbortController();
+      let checks = 0;
+
+      await runVkLongPoll({
+        db,
+        signal: controller.signal,
+        sleep: async () => undefined,
+        log: () => undefined,
+        methods: {
+          async getLongPollServer() {
+            return { server: "queue.vk.ru/im1", key: "k", ts: "10", pts: "1" };
+          },
+          async getLongPollHistory() {
+            throw new Error("history was not expected");
+          },
+        },
+        fetch: async () => {
+          checks += 1;
+          if (checks === 1) {
+            return new Response(
+              JSON.stringify({
+                ts: "11",
+                updates: [[4, 21, 0, 7, SENT_AT, "после сети", {}]],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          controller.abort();
+          throw new DOMException("The operation was aborted", "AbortError");
+        },
+        onEvent: async (event) => {
+          await ingest.handle(event);
+        },
+      });
+
+      expect(sends).toBe(1);
+      expect(checks).toBe(2);
+      expect(listMessages(db, 7)[0]).toMatchObject({ body: "после сети", tgMessageId: null });
     });
   });
 });

@@ -270,6 +270,12 @@ describe("docker-compose.yml", () => {
     expect(app.environment).toEqual({ PORT: "3000", DATA_DIR: "/data" });
     expect(app.volumes).toEqual(["bridge-data:/data"]);
     expect(app.restart).toBe("unless-stopped");
+    expect(app.healthcheck).toMatchObject({
+      interval: "30s",
+      timeout: "5s",
+      retries: 3,
+      start_period: "60s",
+    });
     expect(app.expose).toEqual(["3000"]);
     expect(app.ports).toBeUndefined();
     expect(app.deploy).toEqual({ replicas: 1 });
@@ -323,6 +329,8 @@ describe("Dockerfile", () => {
     expect(dockerfile).toContain("COPY --from=build /export/webapp ./webapp");
     expect(dockerfile).toContain("mkdir -p /data");
     expect(dockerfile).toContain('CMD ["node", "dist/index.js"]');
+    expect(dockerfile).toContain("HEALTHCHECK");
+    expect(dockerfile).toContain("/healthz");
     expect(dockerfile).not.toMatch(/^\s*COPY\s+\.env\b/m);
   });
 });

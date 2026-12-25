@@ -3,14 +3,16 @@ import {
   MESSAGE_PAGE_SIZE,
   addMessageTelegramId,
   findMessageByTelegram,
+  getMessage,
   insertMessage,
   listMessages,
+  listUndeliveredInbound,
   setMessageTelegramIds,
   updateMessageMedia,
   type NewMessage,
 } from "./messages.js";
 import { openDatabase } from "./open.js";
-import { getPeer, upsertPeer } from "./peers.js";
+import { getPeer, setPeerFlags, upsertPeer } from "./peers.js";
 
 type Bridge = ReturnType<typeof openDatabase>;
 
@@ -512,6 +514,27 @@ describe("findMessageByTelegram media links", () => {
       expect(telegramLinks(db)).toEqual([
         { tg_chat_id: 5, tg_message_id: 9, message_id: first.message.id },
       ]);
+    });
+  });
+});
+
+describe("listUndeliveredInbound", () => {
+  it("returns recent incoming rows without a telegram id and skips muted peers", () => {
+    withMemory((db) => {
+      upsertPeer(db, { peerId: 7, now: 1 });
+      upsertPeer(db, { peerId: 8, now: 1 });
+      setPeerFlags(db, 8, { muted: true }, 2);
+      const recent = insertMessage(db, message({ vkMessageId: 1, body: "live", createdAt: 200 }));
+      insertMessage(db, message({ vkMessageId: 2, body: "old", createdAt: 10 }));
+      insertMessage(
+        db,
+        message({ vkMessageId: 3, body: "sent", createdAt: 200, tgChatId: 1, tgMessageId: 9 }),
+      );
+      insertMessage(db, message({ peerId: 8, vkMessageId: 4, body: "muted", createdAt: 200 }));
+      insertMessage(db, message({ vkMessageId: 5, direction: "out", body: "mine", createdAt: 200 }));
+
+      expect(getMessage(db, recent.message.id)?.body).toBe("live");
+      expect(listUndeliveredInbound(db, { since: 100 }).map((row) => row.body)).toEqual(["live"]);
     });
   });
 });

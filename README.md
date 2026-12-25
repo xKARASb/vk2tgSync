@@ -39,7 +39,7 @@ docker compose up -d --build
 
 Образ собирает TypeScript и Mini App и запускает `node dist/index.js` — ту же команду, что `npm start`. Compose её не переопределяет. Том `bridge-data` — это `/data/bridge.sqlite`. Caddy публикует 80 и 443 и проксирует на приложение. Реплика `app` ровно одна, порт 3000 наружу не публикуется.
 
-Проверка: `curl -fsS https://$DOMAIN/healthz` отвечает `ok`.
+Проверка: `curl -fsS https://$DOMAIN/healthz` отвечает `ok`. Если цикл long poll не завершался около двух минут, ответ 503 и тело `degraded`. Сам Docker HEALTHCHECK unhealthy-контейнер не перезапускает: при простое около трёх минут процесс выходит с кодом 1, и `restart: unless-stopped` поднимает его снова. После рестарта пропущенные события догоняются по `lp_pts`, а входящие строки без `tg_message_id` за последние 7 дней (не mute и не exclude) отправляются в Telegram повторно, без дублей.
 
 В Telegram откройте бота и отправьте `/start`. Кнопка меню «Приложение» открывает Mini App.
 

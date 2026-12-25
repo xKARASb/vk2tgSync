@@ -3,6 +3,7 @@ import { Bot, InlineKeyboard } from "grammy";
 import { getPeer, setPeerFlags } from "../db/peers.js";
 import {
   addMessageTelegramId,
+  getMessage,
   setMessageTelegramIds,
   type Message,
 } from "../db/messages.js";
@@ -30,6 +31,7 @@ import {
   type OutboundBytes,
   type SentFile,
 } from "./send-files.js";
+import { withTelegramRetry } from "./telegram-retry.js";
 
 /**
  * One VK message posted into the owner's private chat.
@@ -104,6 +106,9 @@ export interface CreatePushOptions {
   dataDir?: string;
   /** `readMediaFile` satisfies this. */
   readMedia?: PushMediaReader;
+  /** Pause between Telegram send retries. Tests pass a stub. */
+  sleep?: (ms: number) => Promise<void>;
+  log?: (message: string) => void;
 }
 
 export interface PushInput {
@@ -160,6 +165,10 @@ export function createPush(options: CreatePushOptions): Push {
     async send(input) {
       assertSafeInteger(input.messageRowId, "messageRowId");
       assertSafeInteger(input.peerId, "peerId");
+      const already = getMessage(options.db, input.messageRowId);
+      if (already?.tgMessageId !== null && already?.tgMessageId !== undefined) {
+        return already;
+      }
       const peer = getPeer(options.db, input.peerId);
       const column = loadMediaColumn(options.db, input.messageRowId);
       const parsed = parseMediaColumn(column);
@@ -175,18 +184,25 @@ export function createPush(options: CreatePushOptions): Push {
           ...delivered.links,
         ],
       });
-      const sent = await options.api.sendMessage(options.ownerId, formatted.text, {
-        parse_mode: formatted.parse_mode,
-        reply_markup: pushKeyboard(
-          input.peerId,
-          peer?.muted ?? false,
-          options.publicBaseUrl,
-          input.messageRowId,
-          delivered.hasPoll
-            ? pollAppUrl(options.publicBaseUrl, input.peerId, input.messageRowId)
-            : undefined,
-        ),
-      });
+      const sent = await withTelegramRetry(
+        () =>
+          options.api.sendMessage(options.ownerId, formatted.text, {
+            parse_mode: formatted.parse_mode,
+            reply_markup: pushKeyboard(
+              input.peerId,
+              peer?.muted ?? false,
+              options.publicBaseUrl,
+              input.messageRowId,
+              delivered.hasPoll
+                ? pollAppUrl(options.publicBaseUrl, input.peerId, input.messageRowId)
+                : undefined,
+            ),
+          }),
+        {
+          ...(options.sleep ? { sleep: options.sleep } : {}),
+          ...(options.log ? { log: options.log } : {}),
+        },
+      );
       assertSafeInteger(sent.chat.id, "tgChatId");
       assertSafeInteger(sent.message_id, "tgMessageId");
       const stored = setMessageTelegramIds(

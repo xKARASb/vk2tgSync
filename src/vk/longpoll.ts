@@ -10,6 +10,11 @@
  *
  * Incoming and outgoing messages are both delivered. `Inbound.outgoing` is
  * the mark. The consumer dedupes.
+ *
+ * A consumer error on one event is logged and the rest of the batch still
+ * runs. The outer loop never exits on an unexpected error: it waits with
+ * capped exponential backoff, fetches a new long poll server, catches up
+ * from `lp_pts`, and continues. Aborting `signal` is the only clean stop.
  */
 
 import type Database from "better-sqlite3";
@@ -38,8 +43,8 @@ export const LONG_POLL_HISTORY_TRUNCATED =
   "Часть истории ВК обрезана: разрыв длиннее 20 страниц.";
 export const LONG_POLL_VERSION_REJECTED = "Сервер ВК отверг версию long poll.";
 
-const BACKOFF_START_MS = 1_000;
-const BACKOFF_MAX_MS = 30_000;
+export const BACKOFF_START_MS = 1_000;
+export const BACKOFF_MAX_MS = 30_000;
 const FAILED_VERSION_PAUSE_MS = 30_000;
 const CURSOR_TEXT = /^\d{1,40}$/;
 
@@ -67,6 +72,11 @@ export interface RunVkLongPollOptions {
    * Not an environment variable.
    */
   deadlineMs?: number;
+  /**
+   * Called after catch-up and after each successful `a_check`, including an
+   * empty `updates` list. A throw is logged and does not stop the loop.
+   */
+  onCycle?: () => Promise<void> | void;
 }
 
 type SessionOutcome = "stop" | "refresh" | "version";
@@ -102,6 +112,7 @@ interface Loop {
   deadlineMs: number;
   version: number;
   serverBackoff: number;
+  onCycle: (() => Promise<void> | void) | undefined;
 }
 
 /**
@@ -123,13 +134,25 @@ export async function runVkLongPoll(options: RunVkLongPollOptions): Promise<void
     deadlineMs: options.deadlineMs ?? LP_HTTP_TIMEOUT_MS,
     version: readStoredVersion(options.db),
     serverBackoff: BACKOFF_START_MS,
+    onCycle: options.onCycle,
   };
 
-  try {
-    await run(loop, options.onNotice);
-  } catch (error) {
-    if (error instanceof LongPollStopped || options.signal?.aborted) return;
-    throw error;
+  let restartBackoff = BACKOFF_START_MS;
+  while (!loop.signal?.aborted) {
+    try {
+      await run(loop, options.onNotice);
+      return;
+    } catch (error) {
+      if (error instanceof LongPollStopped || options.signal?.aborted) return;
+      loop.log(`VK long poll error: ${errorText(error)}`);
+      try {
+        await pause(loop, restartBackoff);
+      } catch (pauseError) {
+        if (pauseError instanceof LongPollStopped || options.signal?.aborted) return;
+        throw pauseError;
+      }
+      restartBackoff = nextBackoff(restartBackoff);
+    }
   }
 }
 
@@ -169,6 +192,7 @@ async function run(
         }
       }
       catchUpNext = false;
+      await cycle(loop);
     }
 
     const outcome = await pollSession(loop, server, onNotice);
@@ -249,11 +273,12 @@ async function pollSession(
     for (const update of parsed.updates) {
       const event = parseVkEvent(update, loop.parseOptions);
       if (!event) continue;
-      await loop.onEvent(event);
+      await deliver(loop, event);
     }
     setLpTs(loop.db, parsed.ts);
     if (parsed.pts !== null) setLpPts(loop.db, parsed.pts);
     ts = parsed.ts;
+    await cycle(loop);
   }
 
   return "stop";
@@ -270,7 +295,7 @@ async function catchUp(loop: Loop, startPts: string): Promise<boolean> {
     for (const item of history.messages) {
       const event = parseVkEvent(item, loop.parseOptions);
       if (!event) continue;
-      await loop.onEvent(withTitle(event, history.conversations));
+      await deliver(loop, withTitle(event, history.conversations));
     }
     setLpPts(loop.db, history.newPts);
     if (!history.more || history.newPts === pts) return false;
@@ -449,8 +474,33 @@ function integer(value: unknown): number | undefined {
   return undefined;
 }
 
-function nextBackoff(current: number): number {
+export function nextBackoff(current: number): number {
   return Math.min(current * 2, BACKOFF_MAX_MS);
+}
+
+async function deliver(loop: Loop, event: Inbound): Promise<void> {
+  try {
+    await loop.onEvent(event);
+  } catch (error) {
+    if (isStop(error, loop.signal)) throw new LongPollStopped();
+    loop.log(`VK long poll event failed: ${errorText(error)}`);
+  }
+}
+
+async function cycle(loop: Loop): Promise<void> {
+  if (!loop.onCycle) return;
+  try {
+    await loop.onCycle();
+  } catch (error) {
+    if (isStop(error, loop.signal)) throw new LongPollStopped();
+    loop.log(`VK long poll cycle failed: ${errorText(error)}`);
+  }
+}
+
+function errorText(error: unknown): string {
+  if (!(error instanceof Error)) return "error";
+  const detail = error.message.trim();
+  return detail.length > 0 ? `${error.name}: ${detail}` : error.name;
 }
 
 function isRetryableMethod(error: unknown): boolean {

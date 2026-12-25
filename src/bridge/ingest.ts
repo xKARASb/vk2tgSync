@@ -8,10 +8,16 @@
  * newline-joined HTML fragments the history backfill stores.
  *
  * The row is inserted with INSERT OR IGNORE on the VK message id. A repeat
- * is not pushed. Outgoing rows are stored and not pushed. Incoming rows are
+ * that already has a Telegram id is not pushed again. A repeat whose
+ * `tg_message_id` is still null is retried when the peer is neither muted
+ * nor excluded. Outgoing rows are stored and not pushed. Incoming rows are
  * pushed only when the peer is neither muted nor excluded, and the Telegram
  * id is written on that row so a reply can find the dialog. When the name
  * was not learned, the header is the peer id and the push is not deferred.
+ * A Telegram send failure is logged and the row stays stored with
+ * `tg_message_id` null. `retryUndelivered` later resends recent incoming
+ * rows in that state, including media rows, without a second post once the
+ * Telegram id is written.
  *
  * Before the insert, attachments become the stable media model. The column
  * gets that model and not a download URL. `extra` is still
@@ -29,8 +35,14 @@
 
 import type Database from "better-sqlite3";
 
-import { insertMessage, type Message } from "../db/messages.js";
-import { upsertPeer, type Peer } from "../db/peers.js";
+import {
+  getMessage,
+  insertMessage,
+  listUndeliveredInbound,
+  UNDELIVERED_MAX_AGE_SECONDS,
+  type Message,
+} from "../db/messages.js";
+import { getPeer, upsertPeer, type Peer } from "../db/peers.js";
 import { saveMediaFile } from "../media/store.js";
 import type { Push, PushInput } from "../tg/push.js";
 import { summarizeAttachments } from "../vk/attachments.js";
@@ -75,9 +87,17 @@ export interface CreateIngestOptions {
   download?: typeof fetch;
   /** `saveMediaFile` target. Tests pass a stub. */
   store?: IngestMediaStore;
+  log?: (message: string) => void;
 }
 
-export type IngestReason = "deleted" | "service" | "duplicate" | "outgoing" | "muted" | "excluded";
+export type IngestReason =
+  | "deleted"
+  | "service"
+  | "duplicate"
+  | "outgoing"
+  | "muted"
+  | "excluded"
+  | "undelivered";
 
 export interface IngestResult {
   action: "skipped" | "stored" | "pushed";
@@ -89,6 +109,12 @@ export interface IngestResult {
 export interface Ingest {
   /** One long-poll or history event. The same function is the long-poll `onEvent`. */
   handle(event: Inbound): Promise<IngestResult>;
+  /**
+   * Resend recent incoming rows whose Telegram id is still null.
+   * Muted, excluded, outgoing, and older than seven days are skipped.
+   * A row that already has a Telegram id is not posted again.
+   */
+  retryUndelivered(): Promise<void>;
 }
 
 export function createIngest(options: CreateIngestOptions): Ingest {
@@ -96,8 +122,55 @@ export function createIngest(options: CreateIngestOptions): Ingest {
   const db = options.db;
   const names = options.names;
   const push = options.push;
+  const log = options.log ?? (() => undefined);
+
+  const pushStored = async (
+    row: Message,
+    peer: Peer,
+    fragments: readonly string[],
+    models: readonly MediaModel[],
+  ): Promise<IngestResult> => {
+    const current = getMessage(db, row.id) ?? row;
+    if (current.tgMessageId !== null) {
+      return { action: "stored", reason: "duplicate", message: current };
+    }
+    try {
+      const message = await push.send(
+        withMediaModel(
+          {
+            messageRowId: current.id,
+            peerId: current.peerId,
+            title: headerTitle(peer, current.peerId),
+            senderName: senderLabel(current.senderName, current.senderVkId ?? undefined, current.peerId),
+            text: current.body,
+            attachments: fragments,
+          },
+          models,
+        ),
+      );
+      return { action: "pushed", message };
+    } catch (error) {
+      log(`vk2tg telegram send failed: ${error instanceof Error ? error.message : "error"}`);
+      return { action: "stored", reason: "undelivered", message: getMessage(db, current.id) ?? current };
+    }
+  };
 
   return {
+    async retryUndelivered() {
+      const stamp = requireNow(now());
+      const since = stamp - UNDELIVERED_MAX_AGE_SECONDS;
+      const rows = listUndeliveredInbound(db, { since, limit: 50 });
+      for (const row of rows) {
+        const peer = getPeer(db, row.peerId);
+        if (!peer || peer.muted || peer.excluded) continue;
+        const fresh = getMessage(db, row.id);
+        if (!fresh || fresh.tgMessageId !== null || fresh.direction !== "in") continue;
+        const fragments = extraFragments(fresh.extra);
+        const models = parseStoredModels(fresh.media);
+        await pushStored(fresh, peer, fragments, models);
+      }
+    },
+
     async handle(event) {
       if (event.deleted) return skipped("deleted");
       if (event.service) return skipped("service");
@@ -133,6 +206,15 @@ export function createIngest(options: CreateIngestOptions): Ingest {
       );
 
       if (!inserted.inserted) {
+        if (
+          inserted.message.direction === "in" &&
+          inserted.message.tgMessageId === null &&
+          !peer.excluded &&
+          !peer.muted &&
+          inserted.message.createdAt >= stamp - UNDELIVERED_MAX_AGE_SECONDS
+        ) {
+          return pushStored(inserted.message, peer, fragments, models);
+        }
         return { action: "stored", reason: "duplicate", message: inserted.message };
       }
       await keepFiles(db, inserted.message.id, parsed, stamp, options.download, options.store);
@@ -146,22 +228,27 @@ export function createIngest(options: CreateIngestOptions): Ingest {
         return { action: "stored", reason: "muted", message: inserted.message };
       }
 
-      const message = await push.send(
-        withMediaModel(
-          {
-            messageRowId: inserted.message.id,
-            peerId: event.peerId,
-            title: headerTitle(peer, event.peerId),
-            senderName: senderLabel(senderName, event.senderVkId, event.peerId),
-            text: event.text,
-            attachments: fragments,
-          },
-          models,
-        ),
-      );
-      return { action: "pushed", message };
+      return pushStored(inserted.message, peer, fragments, models);
     },
   };
+}
+
+function extraFragments(extra: string | null): string[] {
+  if (extra === null || extra.length === 0) return [];
+  return extra.split("\n").filter((line) => line.length > 0);
+}
+
+function parseStoredModels(raw: string | null): MediaModel[] {
+  if (raw === null) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is MediaModel => {
+      return typeof item === "object" && item !== null && "kind" in item;
+    });
+  } catch {
+    return [];
+  }
 }
 
 function skipped(reason: "deleted" | "service"): IngestResult {
