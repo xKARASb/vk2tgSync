@@ -58,6 +58,16 @@ export interface InsertMessageResult {
   message: Message;
 }
 
+/** How far back undelivered inbound retry looks. */
+export const UNDELIVERED_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+
+export interface ListUndeliveredInboundOptions {
+  /** Unix seconds. Rows with `created_at` strictly older than this are omitted. */
+  since: number;
+  /** Defaults to 50. */
+  limit?: number;
+}
+
 export interface ListMessagesOptions {
   /**
    * Row id already shown to the reader. The page is strictly older than that
@@ -215,6 +225,40 @@ export function listMessages(
   return rows.reverse().map(mapMessage);
 }
 
+/** One stored row, or null when `id` is missing. */
+export function getMessage(db: Sqlite, id: number): Message | null {
+  assertSafeInteger(id, "id");
+  const row = db.prepare<[number], MessageRow>(`${SELECT_MESSAGE} WHERE id = ?`).get(id);
+  return row ? mapMessage(row) : null;
+}
+
+/**
+ * Incoming rows that never received a Telegram id. Muted and excluded peers
+ * are omitted. Oldest first so a retry keeps conversation order.
+ */
+export function listUndeliveredInbound(
+  db: Sqlite,
+  options: ListUndeliveredInboundOptions,
+): Message[] {
+  assertSafeInteger(options.since, "since");
+  const limit = options.limit ?? 50;
+  if (!Number.isSafeInteger(limit) || limit < 0) {
+    throw new TypeError("limit must be a non-negative integer");
+  }
+  const rows = db
+    .prepare<[number, number], MessageRow>(
+      `${SELECT_MESSAGE}
+       WHERE direction = 'in'
+         AND tg_message_id IS NULL
+         AND created_at >= ?
+         AND peer_id IN (SELECT peer_id FROM peers WHERE muted = 0 AND excluded = 0)
+       ORDER BY created_at ASC, id ASC
+       LIMIT ?`,
+    )
+    .all(options.since, limit);
+  return rows.map(mapMessage);
+}
+
 /**
  * Write the Telegram ids after a push or an owner reply.
  * The columns stay the primary pair. The same pair is inserted into
@@ -308,11 +352,6 @@ function findByVk(db: Sqlite, peerId: number, vkMessageId: number): Message | nu
       `${SELECT_MESSAGE} WHERE peer_id = ? AND vk_message_id = ?`,
     )
     .get(peerId, vkMessageId);
-  return row ? mapMessage(row) : null;
-}
-
-function getMessage(db: Sqlite, id: number): Message | null {
-  const row = db.prepare<[number], MessageRow>(`${SELECT_MESSAGE} WHERE id = ?`).get(id);
   return row ? mapMessage(row) : null;
 }
 

@@ -72,6 +72,16 @@ describe("GET /healthz", () => {
     expect(response.headers["content-type"]).toMatch(/^text\/plain/);
   });
 
+  it("answers 503 degraded when the poll loop is stale", async () => {
+    const app = await build({
+      staticRoot: path.join(tmpdir(), "vk2tg-absent-static"),
+      healthz: () => ({ ok: false, body: "degraded" }),
+    });
+    const response = await app.inject({ method: "GET", url: "/healthz" });
+    expect(response.statusCode).toBe(503);
+    expect(response.body).toBe("degraded");
+  });
+
   it("does not accept other methods", async () => {
     const app = await build({ staticRoot: path.join(tmpdir(), "vk2tg-absent-static") });
     const response = await app.inject({ method: "POST", url: "/healthz" });

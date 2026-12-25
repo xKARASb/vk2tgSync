@@ -6,11 +6,22 @@ import Fastify, { type FastifyInstance } from "fastify";
 
 export type RegisterApi = (app: FastifyInstance) => void | Promise<void>;
 
+export type HealthzStatus = {
+  /** When false, `/healthz` answers 503. */
+  ok: boolean;
+  body?: string;
+};
+
 export type CreateServerOptions = {
   /** Served at `/` when it is an existing directory. Defaults to project `webapp/dist`. */
   staticRoot?: string;
   /** Registers `/api` after `/healthz` and before static files. */
   registerApi?: RegisterApi;
+  /**
+   * Live poll status. Omit it to keep `/healthz` at 200 `ok`.
+   * A stalled loop should return `{ ok: false, body: "degraded" }`.
+   */
+  healthz?: () => HealthzStatus;
 };
 
 const LISTEN_HOST = "0.0.0.0";
@@ -32,7 +43,12 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   const app = Fastify();
 
   try {
-    app.get("/healthz", async () => "ok");
+    app.get("/healthz", async (_request, reply) => {
+      const status = options.healthz?.() ?? { ok: true, body: "ok" };
+      const body = status.body ?? (status.ok ? "ok" : "degraded");
+      if (!status.ok) return reply.code(503).type("text/plain").send(body);
+      return reply.type("text/plain").send(body);
+    });
 
     if (options.registerApi) {
       await options.registerApi(app);

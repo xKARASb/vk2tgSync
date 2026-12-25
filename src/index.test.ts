@@ -499,6 +499,77 @@ describe("startBridge", () => {
       boot.restore();
     }
   });
+
+  it("marks /healthz degraded when the poll loop is stale and exits so Docker can restart", async () => {
+    let now = 1_000_000;
+    const exits: number[] = [];
+    const logs: string[] = [];
+    const dataDir = mkdtempSync(path.join(tmpdir(), "vk2tg-watchdog-"));
+    const config = loadConfig({
+      TG_BOT_TOKEN: TOKEN,
+      TG_OWNER_ID: String(OWNER_ID),
+      VK_COOKIES: COOKIES,
+      PUBLIC_BASE_URL: PUBLIC_URL,
+      DOMAIN: "bridge.example",
+      DATA_DIR: dataDir,
+      PORT: "3212",
+    });
+    let http: FastifyInstance | undefined;
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url !== VKME_MINT_URL) return new Response("no", { status: 500 });
+      return new Response(
+        JSON.stringify([{ access_token: "minted-token", expires: 3600, user_id: 99, profile_type: 0 }]),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    try {
+      const bridge = await startBridge(config, {
+        fetch: fetchImpl,
+        staticRoot: path.join(tmpdir(), "vk2tg-boot-no-static"),
+        log: (message) => logs.push(message),
+        openDatabase: () => openDatabase(":memory:"),
+        createBot: (options) => stubBot(options, []),
+        listen: async (app) => {
+          http = app;
+          return "stub";
+        },
+        startBot: async () => undefined,
+        stopBot: async () => undefined,
+        runLongPoll: async (options) => {
+          if (options.signal?.aborted || !options.signal) return;
+          await new Promise<void>((resolve) => {
+            options.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+        nowMs: () => now,
+        pollStaleMs: 100,
+        pollWatchdogMs: 200,
+        watchdogIntervalMs: 20,
+        exitProcess: (code) => {
+          exits.push(code);
+        },
+      });
+      bridges.push(bridge);
+      if (!http) throw new Error("http missing");
+
+      const fresh = await http.inject({ method: "GET", url: "/healthz" });
+      expect(fresh.statusCode).toBe(200);
+      expect(fresh.body).toBe("ok");
+
+      now += 100;
+      const stale = await http.inject({ method: "GET", url: "/healthz" });
+      expect(stale.statusCode).toBe(503);
+      expect(stale.body).toBe("degraded");
+
+      now += 100;
+      await vi.waitFor(() => expect(exits).toEqual([1]));
+      expect(logs.some((line) => line.includes("poll stalled"))).toBe(true);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("start command", () => {
